@@ -1,9 +1,8 @@
 # nnQC v2: 3D models
 
 nnQC v2 is a standalone 3D version of nnQC. Compatibility with the 2D API and
-checkpoints is not required. The 2D files remain in the checkout until their
-removal is approved. The models below are implemented and tested on CPU. The
-training loop, the data pipeline and the sampling loop are not written yet.
+checkpoints is not required. The v1 2D code is in `nnqc/v1/`. The QC metrics
+that both versions use are in `nnqc/commons.py`.
 
 ## Components
 
@@ -31,6 +30,24 @@ training loop, the data pipeline and the sampling loop are not written yet.
     vectors. One token for each organ. It replaces the 2D slice-ratio expert.
   - `build_maisi_image_encoder`: the MAISI image autoencoder architecture,
     in float32, with an optional checkpoint.
+- `data.py`: task registry (`spleen`, `prostate`, `cardiac`) on the MSD
+  layout (`imagesTr/`, `labelsTr/`), patient-wise split (seed 0, 20 % for
+  validation), and cached deterministic transforms: RAS, MAISI intensity
+  scaling (CT -1000..1000 HU, MRI percentiles 0..99.5), crop to the label
+  foreground, resize to the task `patch_size`.
+- `corruptions.py`: 3D corruptions on the GPU (erode, dilate, cut, blob,
+  shift, class swap, dropped slices) that make the candidate masks.
+- `train.py`: `python -m nnqc.v2.train`, both stages with resume:
+  - stage 1, mask VAE-GAN: Dice-CE + KL (1e-6) + least-squares adversarial
+    loss (0.01, after 50 epochs). A 3D `PatchDiscriminator` sees softmax
+    probabilities. There is no perceptual loss.
+  - stage 2, LDM: noise MSE with a DDPM schedule (1000 steps), EMA (0.999),
+    DDIM sampling (10 steps) for validation. The MAISI scan latents are
+    computed once at the start of the stage.
+  - validation: Dice and HD95 (voxels of the resized patch) for each class,
+    QC error |Dice(candidate, generated) - Dice(candidate, real)| and Pearson r,
+    slice panels, 3D renders and TensorBoard meshes (real | candidate | generated).
+- `visualize.py`: marching-cubes meshes and figures for TensorBoard.
 - `text_embeddings.py`: `embed_organ_names` gives L2-normalized
   Qwen3-Embedding-0.6B vectors (1024 values) with last-token pooling. Run it
   once before training and save the result.
@@ -39,11 +56,29 @@ The mask autoencoder and scan image encoder have different roles. The former
 supplies a mask latent for diffusion. The latter supplies anatomy information
 for conditioning. Do not substitute one checkpoint for the other.
 
+## Training on Jean Zay
+
+Sync the code to `$WORK/nnQC-v2`, then submit a chain of 20 h jobs for each
+task (`vnc@h100`, `qos_gpu_h100-t3`):
+
+```sh
+scripts/v2/jz/submit_chain.sh spleen 3 --epochs 5000
+```
+
+Runs go to `$SCRATCH/nnqc/runs_v2/<task>/` (`autoencoder/`, `diffusion/`,
+`tensorboard/`, `slurm_logs/`). The data comes from `$WORK/PanQC/datasets`.
+`$SCRATCH` deletes files that nobody reads for 30 days: copy the final
+checkpoints to `$WORK`. To monitor, run `scripts/v2/jz/tensorboard.sh` on
+your own computer and open http://localhost:6006.
+
 ## MAISI image encoder notes
 
 - The image checkpoint is `models/autoencoder_v1.pt` in the Hugging Face
-  repo `nvidia/NV-Generate-CT`. It is a plain state dict for the
-  architecture in `build_maisi_image_encoder`. It is not downloaded yet.
+  repo `nvidia/NV-Generate-CT`. On Jean Zay, the training uses
+  `models/autoencoder.pt` of the `maisi_ct_generative` bundle in
+  `commun/grace-med/checkpoints/maisi/`. It loads strictly into
+  `build_maisi_image_encoder`. It is not confirmed to be the same file as
+  `autoencoder_v1.pt`.
 - The MAISI convolutions split the volume into `num_splits` chunks along
   the first spatial axis. Use `num_splits=1` for volumes smaller than
   about 64 voxels on that axis. The weights do not change.
@@ -107,6 +142,8 @@ imports and research workflows were not checked.
 
 ## Change log
 
+- Added the training pipeline (`data.py`, `corruptions.py`, `train.py`,
+  `visualize.py`) and the Jean Zay scripts in `scripts/v2/jz/`.
 - Moved the v1 modules to `nnqc/v1/`, the shared QC metrics (`metrics.py`) to
   `nnqc/commons.py`, and the v2 scripts to `scripts/v2/`. The top-level
   `nnqc` API and the `nnqc` command still work (they point to `nnqc.v1`).
