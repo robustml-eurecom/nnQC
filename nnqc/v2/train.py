@@ -1,10 +1,15 @@
-"""Train nnQC v2 (3D) on one task: stage 1 mask VAE-GAN, then stage 2 latent diffusion.
+"""Train nnQC v2 (3D) on one task, in 3 stages:
 
-Usage (one task, both stages)::
+1. ``autoencoder``: the mask VAE-GAN.
+2. ``reconstruction``: the LDM with the real mask as the candidate. It stops when the generated
+   Dice reaches ``--reconstruction-target-dice`` (0.90), or after ``--reconstruction-epochs``.
+3. ``diffusion``: the LDM, from the reconstruction weights, with corrupted candidates.
+
+Usage (one task, all stages)::
 
     python -m nnqc.v2.train --task spleen --output-dir runs_v2/spleen \\
         --maisi-checkpoint /path/to/maisi_ct_generative/models/autoencoder.pt \\
-        --autoencoder-epochs 500 --diffusion-epochs 5000
+        --autoencoder-epochs 500 --reconstruction-epochs 5000 --diffusion-epochs 5000
 
 The run continues from ``<output-dir>/<stage>/last.pt``. A finished stage is
 skipped. Thus the same command can run again in each job of a Slurm chain.
@@ -15,7 +20,7 @@ TensorBoard logs go to ``<output-dir>/tensorboard/<stage>``:
 
 - SCALARS: training losses, validation Dice and HD95 (in voxels of the
   resized patch) of the reconstructed masks, for each class and their mean.
-  Stage 2 also logs the QC error: |Dice(candidate, generated) - Dice(candidate, real)|.
+  The diffusion stage also logs the QC error: |Dice(candidate, generated) - Dice(candidate, real)|.
 - IMAGES: slice panels, static 3D renders, and the QC scatter plot.
 - MESH: interactive 3D surfaces, real | (candidate |) generated.
 """
@@ -59,6 +64,8 @@ class TrainingConfig:
     data_root: str | None = None
 
     autoencoder_epochs: int = 500
+    reconstruction_epochs: int = 5000
+    reconstruction_target_dice: float = 0.90
     diffusion_epochs: int = 5000
     seed: int = 0
 
@@ -88,7 +95,9 @@ class TrainingConfig:
     patch_size: tuple[int, int, int] | None = None
     max_cases: int | None = None
     num_workers: int = 8
-    stages: list[str] = field(default_factory=lambda: ["autoencoder", "diffusion"])
+    stages: list[str] = field(
+        default_factory=lambda: ["autoencoder", "reconstruction", "diffusion"]
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -117,13 +126,18 @@ class StopRequest:
 
 
 def stage_is_finished(output_dir: Path, stage_name: str, epochs: int) -> bool:
-    """A stage is finished when its last checkpoint reached ``epochs``. A larger ``epochs`` extends it."""
+    """A stage is finished when its last checkpoint reached ``epochs`` or its target Dice.
+
+    A larger ``epochs`` extends a stage that stopped at ``epochs``.
+    """
     last_path = output_dir / stage_name / "last.pt"
 
     if not last_path.is_file():
         return False
 
-    return torch.load(last_path, map_location="cpu", weights_only=False)["epoch"] >= epochs
+    checkpoint = torch.load(last_path, map_location="cpu", weights_only=False)
+
+    return checkpoint.get("target_reached", False) or checkpoint["epoch"] >= epochs
 
 
 def save_checkpoint(state: dict, path: Path) -> None:
@@ -596,8 +610,15 @@ def validate_diffusion(
     writer: SummaryWriter,
     epoch: int,
     device: torch.device,
+    stage_name: str = "diffusion",
 ) -> float:
+    """Sample a corrected mask for each validation case. Return the mean generated Dice.
+
+    In the reconstruction stage the candidate is the real mask, thus there is no QC score.
+    """
     task = TASKS[config.task]
+    is_reconstruction = stage_name == "reconstruction"
+    stage_epochs = config.reconstruction_epochs if is_reconstruction else config.diffusion_epochs
     ldm_for_sampling.eval()
 
     generated_dice, generated_hd95 = [], []
@@ -607,10 +628,14 @@ def validate_diffusion(
         labels = batch["label"].as_tensor().to(device)
 
         # The same candidate and the same start noise at each validation, so the curves are comparable.
-        case_generator = torch.Generator().manual_seed(10_000 + case_index)
-        candidate_labels = corrupt_labels(labels[0, 0], case_generator, clean_probability=0.0)[
-            None, None
-        ]
+        if is_reconstruction:
+            candidate_labels = labels
+        else:
+            case_generator = torch.Generator().manual_seed(10_000 + case_index)
+            candidate_labels = corrupt_labels(labels[0, 0], case_generator, clean_probability=0.0)[
+                None, None
+            ]
+
         candidate_one_hot = labels_to_one_hot(candidate_labels, task.num_classes)
 
         context_tokens = team(
@@ -643,9 +668,7 @@ def validate_diffusion(
         qc_scores.append(foreground_mean(qc_dice))
         true_scores.append(foreground_mean(true_dice))
 
-        should_visualize = (
-            epoch % config.visualization_interval == 0 or epoch == config.diffusion_epochs
-        )
+        should_visualize = epoch % config.visualization_interval == 0 or epoch == stage_epochs
         if should_visualize and case_index < config.num_visualized_cases:
             log_volumes(
                 writer,
@@ -664,10 +687,21 @@ def validate_diffusion(
         writer, "val/generated_hd95_voxels", np.concatenate(generated_hd95), task.organ_names, epoch
     )
 
-    # QC metrics
+    if is_reconstruction:
+        tqdm.write(
+            f"[reconstruction] epoch {epoch:5d} | generated Dice {mean_dice:.4f}"
+            f" | generated HD95 {mean_hd95:.2f} voxels"
+        )
+        return mean_dice
+
+    # QC metrics. A candidate equal to the real mask (Dice 1) is not a QC case: leave it out.
     qc_scores_array = np.concatenate(qc_scores)
     true_scores_array = np.concatenate(true_scores)
-    valid_cases = np.isfinite(qc_scores_array) & np.isfinite(true_scores_array)
+    valid_cases = (
+        np.isfinite(qc_scores_array)
+        & np.isfinite(true_scores_array)
+        & (true_scores_array < 1.0 - 1e-6)
+    )
 
     qc_absolute_error = float(
         np.mean(np.abs(qc_scores_array[valid_cases] - true_scores_array[valid_cases]))
@@ -684,8 +718,8 @@ def validate_diffusion(
 
     scatter_figure, scatter_axis = plt.subplots(figsize=(5, 5))
     scatter_axis.scatter(
-        true_scores_array,
-        qc_scores_array,
+        true_scores_array[valid_cases],
+        qc_scores_array[valid_cases],
         s=30,
         color="#7fa7c9",
         edgecolors="#3a3a3a",
@@ -706,11 +740,23 @@ def validate_diffusion(
     return mean_dice
 
 
-def train_diffusion(config: TrainingConfig, loaders, device: torch.device) -> None:
+def train_diffusion(
+    config: TrainingConfig, loaders, device: torch.device, stage_name: str = "diffusion"
+) -> None:
+    """Train the LDM. Two stages use this function:
+
+    - ``reconstruction``: the candidate is the real mask. The stage stops when the generated
+      Dice reaches ``reconstruction_target_dice``, or after ``reconstruction_epochs``.
+    - ``diffusion``: the candidate is a corrupted mask. The stage starts from the weights of
+      the reconstruction stage, if it exists.
+    """
     task = TASKS[config.task]
     training_loader, validation_loader = loaders
 
-    stage_dir = config.output_dir / "diffusion"
+    is_reconstruction = stage_name == "reconstruction"
+    stage_epochs = config.reconstruction_epochs if is_reconstruction else config.diffusion_epochs
+
+    stage_dir = config.output_dir / stage_name
     stage_dir.mkdir(parents=True, exist_ok=True)
 
     last_path = stage_dir / "last.pt"
@@ -719,11 +765,11 @@ def train_diffusion(config: TrainingConfig, loaders, device: torch.device) -> No
     if last_path.is_file():
         resume_checkpoint = torch.load(last_path, map_location=device, weights_only=False)
 
-        if resume_checkpoint["epoch"] >= config.diffusion_epochs:
-            tqdm.write(f"[diffusion] already finished ({resume_checkpoint['epoch']} epochs), skip.")
+        if stage_is_finished(config.output_dir, stage_name, stage_epochs):
+            tqdm.write(f"[{stage_name}] already finished ({resume_checkpoint['epoch']} epochs).")
             return
 
-    writer = SummaryWriter(config.output_dir / "tensorboard" / "diffusion")
+    writer = SummaryWriter(config.output_dir / "tensorboard" / stage_name)
 
     # Frozen stage-1 autoencoder
     autoencoder_path = config.output_dir / "autoencoder" / "best.pt"
@@ -749,8 +795,9 @@ def train_diffusion(config: TrainingConfig, loaders, device: torch.device) -> No
     optimizer = torch.optim.AdamW(ldm.parameters(), lr=config.diffusion_lr, weight_decay=1e-4)
     training_scheduler, sampling_scheduler = build_noise_schedulers(config)
 
-    # Resume, or compute the latent scale factor once
-    start_epoch, best_dice = 0, -1.0
+    # Resume, or start from the reconstruction stage, or compute the latent scale factor once
+    start_epoch, best_dice, target_reached = 0, -1.0, False
+    reconstruction_path = config.output_dir / "reconstruction" / "last.pt"
 
     if resume_checkpoint is not None:
         ldm.load_state_dict(resume_checkpoint["ldm"])
@@ -759,18 +806,32 @@ def train_diffusion(config: TrainingConfig, loaders, device: torch.device) -> No
         start_epoch, best_dice = resume_checkpoint["epoch"], resume_checkpoint["best_dice"]
         scale_factor = resume_checkpoint["scale_factor"]
         tqdm.write(
-            f"[diffusion] resume from epoch {start_epoch} (best generated Dice {best_dice:.4f})."
+            f"[{stage_name}] resume from epoch {start_epoch} (best generated Dice {best_dice:.4f})."
         )
+
+    elif not is_reconstruction and reconstruction_path.is_file():
+        reconstruction_checkpoint = torch.load(
+            reconstruction_path, map_location=device, weights_only=False
+        )
+        ldm.load_state_dict(reconstruction_checkpoint["ldm"])
+        ema_ldm.load_state_dict(reconstruction_checkpoint["ema_ldm"])
+        scale_factor = reconstruction_checkpoint["scale_factor"]
+        tqdm.write(
+            f"[{stage_name}] start from the reconstruction stage"
+            f" (epoch {reconstruction_checkpoint['epoch']})."
+        )
+
     else:
         scale_factor = compute_scale_factor(autoencoder, training_loader, task.num_classes, device)
 
-    tqdm.write(f"[diffusion] latent scale factor {scale_factor:.4f}")
+    tqdm.write(f"[{stage_name}] latent scale factor {scale_factor:.4f}")
     writer.add_scalar("train/scale_factor", scale_factor, start_epoch)
 
     def checkpoint_state(completed_epochs: int, finished: bool) -> dict:
         return {
             "epoch": completed_epochs,
             "finished": finished,
+            "target_reached": target_reached,
             "best_dice": best_dice,
             "scale_factor": scale_factor,
             "config": asdict(config),
@@ -784,8 +845,8 @@ def train_diffusion(config: TrainingConfig, loaders, device: torch.device) -> No
     # Training loop
     ldm.train()
     epoch_bar = progress_bar(
-        range(start_epoch + 1, config.diffusion_epochs + 1),
-        desc=f"{config.task} diffusion",
+        range(start_epoch + 1, stage_epochs + 1),
+        desc=f"{config.task} {stage_name}",
         unit="epoch",
     )
 
@@ -800,9 +861,12 @@ def train_diffusion(config: TrainingConfig, loaders, device: torch.device) -> No
                 real_one_hot = labels_to_one_hot(labels, task.num_classes)
                 clean_latent = autoencoder.sample_latent(real_one_hot).float() * scale_factor
 
-                candidate_labels = corrupt_batch(
-                    labels, corruption_generator, config.clean_candidate_probability
-                )
+                if is_reconstruction:
+                    candidate_labels = labels
+                else:
+                    candidate_labels = corrupt_batch(
+                        labels, corruption_generator, config.clean_candidate_probability
+                    )
                 candidate_one_hot = labels_to_one_hot(candidate_labels, task.num_classes)
 
                 context_tokens = team(
@@ -834,7 +898,7 @@ def train_diffusion(config: TrainingConfig, loaders, device: torch.device) -> No
         writer.add_scalar("train/epoch_seconds", time.time() - epoch_start_time, epoch)
 
         # Validation with the EMA model
-        if epoch % config.validation_interval == 0 or epoch == config.diffusion_epochs:
+        if epoch % config.validation_interval == 0 or epoch == stage_epochs:
             mean_dice = validate_diffusion(
                 ema_ldm.module,
                 autoencoder,
@@ -847,7 +911,10 @@ def train_diffusion(config: TrainingConfig, loaders, device: torch.device) -> No
                 writer,
                 epoch,
                 device,
+                stage_name,
             )
+
+            target_reached = is_reconstruction and mean_dice >= config.reconstruction_target_dice
 
             if mean_dice > best_dice:
                 best_dice = mean_dice
@@ -864,10 +931,17 @@ def train_diffusion(config: TrainingConfig, loaders, device: torch.device) -> No
         epoch_bar.set_postfix(mse=f"{loss_sum / num_steps:.4f}", best_dice=f"{best_dice:.4f}")
 
         # Checkpoint
-        is_finished = epoch == config.diffusion_epochs
+        is_finished = epoch == stage_epochs or target_reached
         if is_finished or epoch % config.checkpoint_interval == 0 or StopRequest.requested:
             save_checkpoint(checkpoint_state(epoch, is_finished), last_path)
             writer.flush()
+
+        if target_reached:
+            tqdm.write(
+                f"[{stage_name}] generated Dice {best_dice:.4f} reached the target"
+                f" {config.reconstruction_target_dice:.2f} at epoch {epoch}: stop."
+            )
+            break
 
         if StopRequest.requested:
             break
@@ -891,13 +965,20 @@ def parse_arguments() -> TrainingConfig:
     )
     parser.add_argument("--data-root", default=None)
     parser.add_argument("--autoencoder-epochs", type=int, default=500)
+    parser.add_argument(
+        "--reconstruction-epochs",
+        type=int,
+        default=5000,
+        help="Maximum length of the LDM stage with clean candidates. 0 skips the stage.",
+    )
+    parser.add_argument("--reconstruction-target-dice", type=float, default=0.90)
     parser.add_argument("--diffusion-epochs", type=int, default=5000)
     parser.add_argument("--adversarial-warmup-epochs", type=int, default=50)
     parser.add_argument(
         "--stages",
         nargs="+",
-        default=["autoencoder", "diffusion"],
-        choices=["autoencoder", "diffusion"],
+        default=["autoencoder", "reconstruction", "diffusion"],
+        choices=["autoencoder", "reconstruction", "diffusion"],
     )
     parser.add_argument("--validation-interval", type=int, default=50)
     parser.add_argument("--visualization-interval", type=int, default=250)
@@ -932,6 +1013,8 @@ def parse_arguments() -> TrainingConfig:
         maisi_checkpoint=maisi_checkpoint,
         data_root=arguments.data_root,
         autoencoder_epochs=arguments.autoencoder_epochs,
+        reconstruction_epochs=arguments.reconstruction_epochs,
+        reconstruction_target_dice=arguments.reconstruction_target_dice,
         diffusion_epochs=arguments.diffusion_epochs,
         adversarial_warmup_epochs=arguments.adversarial_warmup_epochs,
         seed=arguments.seed,
@@ -965,11 +1048,16 @@ def main() -> None:
         TASKS[config.task] = replace(TASKS[config.task], patch_size=config.patch_size)
 
     # Skip the finished stages before the (slow) data caching.
-    stage_epochs = {"autoencoder": config.autoencoder_epochs, "diffusion": config.diffusion_epochs}
+    stage_epochs = {
+        "autoencoder": config.autoencoder_epochs,
+        "reconstruction": config.reconstruction_epochs,
+        "diffusion": config.diffusion_epochs,
+    }
     pending_stages = [
         stage_name
         for stage_name in config.stages
-        if not stage_is_finished(config.output_dir, stage_name, stage_epochs[stage_name])
+        if stage_epochs[stage_name] > 0
+        and not stage_is_finished(config.output_dir, stage_name, stage_epochs[stage_name])
     ]
     if not pending_stages:
         tqdm.write("[nnqc.v2] all stages are already finished.")
@@ -996,7 +1084,7 @@ def main() -> None:
         if stage_name == "autoencoder":
             train_autoencoder(config, (training_loader, validation_loader), device)
         else:
-            train_diffusion(config, (training_loader, validation_loader), device)
+            train_diffusion(config, (training_loader, validation_loader), device, stage_name)
 
         if StopRequest.requested:
             tqdm.write(

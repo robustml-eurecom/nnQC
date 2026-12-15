@@ -144,6 +144,15 @@ imports and research workflows were not checked.
 
 ## Change log
 
+- LDM training in 2 stages. `reconstruction`: the candidate is the real mask,
+  until the generated Dice reaches 0.90 (`--reconstruction-target-dice`) or
+  after `--reconstruction-epochs` (5000). `diffusion`: from these weights,
+  with corrupted candidates, for `--diffusion-epochs` (5000).
+- The QC metrics and plots leave out candidates equal to the real mask (Dice 1).
+- Prostate also uses ProstateX (328 cases of PI-CAI, T2-weighted, with
+  AI-derived HeviAI23 zonal labels, 1 = PZ and 2 = TZ as in MSD). Convert them
+  once with `scripts/v2/jz/prepare_prostatex.py`. A task can now have several
+  `DataSource` folders.
 - Sampling uses 5 DDIM steps from noise. On the trained runs, 5 steps gave
   a lower QC error than 10 steps for each task.
 - `python -m nnqc.v2.evaluate` measures the QC correlation on the validation

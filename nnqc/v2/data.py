@@ -32,16 +32,25 @@ DEFAULT_DATA_ROOT = "/lustre/fswork/projects/rech/rpv/uxl51vf/PanQC/datasets"
 
 
 @dataclass(frozen=True)
-class TaskSpec:
-    """Where the data of one task is, and how to preprocess it.
+class DataSource:
+    """One folder in MSD layout (``imagesTr/``, ``labelsTr/``) under the data root.
 
-    ``num_classes`` includes the background. ``label_suffix`` is added to the
-    image file stem to get the label file name (ACDC uses ``_gt``).
+    ``label_suffix`` is added to the image file stem to get the label file name (ACDC uses ``_gt``).
     """
 
     folder: str
     image_glob: str
-    label_suffix: str
+    label_suffix: str = ""
+
+
+@dataclass(frozen=True)
+class TaskSpec:
+    """Where the data of one task is, and how to preprocess it.
+
+    ``num_classes`` includes the background. All the sources of a task use the same labels.
+    """
+
+    sources: tuple[DataSource, ...]
     modality: str
     num_classes: int
     patch_size: tuple[int, int, int]
@@ -52,9 +61,7 @@ class TaskSpec:
 
 TASKS: dict[str, TaskSpec] = {
     "spleen": TaskSpec(
-        folder="Task09_Spleen",
-        image_glob="spleen_*.nii.gz",
-        label_suffix="",
+        sources=(DataSource("Task09_Spleen", "spleen_*.nii.gz"),),
         modality="ct",
         num_classes=2,
         patch_size=(128, 128, 64),
@@ -62,20 +69,21 @@ TASKS: dict[str, TaskSpec] = {
         organ_names=("spleen",),
     ),
     "prostate": TaskSpec(
-        folder="Task05_Prostate",
-        image_glob="prostate_*.nii.gz",
-        label_suffix="",
+        # MSD prostate (expert labels), and ProstateX from PI-CAI (AI-derived zonal labels,
+        # HeviAI23), converted by scripts/v2/jz/prepare_prostatex.py. Both: 1 = PZ, 2 = TZ.
+        sources=(
+            DataSource("Task05_Prostate", "prostate_*.nii.gz"),
+            DataSource("ProstateX_PICAI", "prostatex_*.nii.gz"),
+        ),
         modality="mri",
         num_classes=3,
         patch_size=(128, 128, 32),
         crop_margin=(16, 16, 2),
         organ_names=("prostate peripheral zone", "prostate transition zone"),
-        image_channel=0,  # T2. Channel 1 is ADC.
+        image_channel=0,  # T2. MSD channel 1 is ADC. ProstateX has only T2.
     ),
     "cardiac": TaskSpec(
-        folder="ACDC",
-        image_glob="patient*_frame[0-9][0-9].nii.gz",
-        label_suffix="_gt",
+        sources=(DataSource("ACDC", "patient*_frame[0-9][0-9].nii.gz", label_suffix="_gt"),),
         modality="mri",
         num_classes=4,
         patch_size=(128, 128, 16),
@@ -95,30 +103,49 @@ def _file_stem(path: Path) -> str:
 
 
 def _patient_of(case_name: str) -> str:
-    """Group the frames of one patient (ACDC) so that they stay in the same split."""
-    return case_name.split("_frame")[0]
+    """Group the cases of one patient so that they stay in the same split.
+
+    ACDC: ``patient001_frame01`` -> ``patient001``. ProstateX: ``prostatex_<patient>_<study>``
+    -> ``prostatex_<patient>``. Other tasks: one case for each patient.
+    """
+    if "_frame" in case_name:
+        return case_name.split("_frame")[0]
+
+    if case_name.startswith("prostatex_"):
+        return case_name.rsplit("_", 1)[0]
+
+    return case_name
 
 
 def find_cases(task_name: str, data_root: str | Path | None = None) -> list[dict[str, str]]:
     """Return ``[{"name", "image", "label"}, ...]`` for each image that has a label."""
     task = TASKS[task_name]
     root = Path(data_root or os.environ.get("NNQC_DATA_ROOT", DEFAULT_DATA_ROOT))
-    task_folder = root / task.folder
 
     cases = []
 
-    for image_path in sorted((task_folder / "imagesTr").glob(task.image_glob)):
-        if image_path.name.startswith("._"):
-            continue
+    for source in task.sources:
+        source_folder = root / source.folder
+        source_cases = []
 
-        case_name = _file_stem(image_path)
-        label_path = task_folder / "labelsTr" / f"{case_name}{task.label_suffix}.nii.gz"
+        for image_path in sorted((source_folder / "imagesTr").glob(source.image_glob)):
+            if image_path.name.startswith("._"):
+                continue
 
-        if label_path.is_file():
-            cases.append({"name": case_name, "image": str(image_path), "label": str(label_path)})
+            case_name = _file_stem(image_path)
+            label_path = source_folder / "labelsTr" / f"{case_name}{source.label_suffix}.nii.gz"
 
-    if not cases:
-        raise FileNotFoundError(f"No image-label pairs for task {task_name!r} in {task_folder}.")
+            if label_path.is_file():
+                source_cases.append(
+                    {"name": case_name, "image": str(image_path), "label": str(label_path)}
+                )
+
+        if not source_cases:
+            raise FileNotFoundError(
+                f"No image-label pairs for task {task_name!r} in {source_folder}."
+            )
+
+        cases.extend(source_cases)
 
     return cases
 

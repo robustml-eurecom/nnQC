@@ -168,6 +168,11 @@ def find_binned_candidates(
         )[None, None]
 
         true_dice = mean_foreground_dice(candidate_labels, labels, num_classes)
+
+        # A candidate equal to the real mask (Dice 1) is not a QC case.
+        if true_dice >= 1.0 - 1e-6:
+            continue
+
         bin_index = int(np.searchsorted(bin_edges, true_dice, side="right")) - 1
 
         if bin_index == num_bins and true_dice == bin_edges[-1]:
