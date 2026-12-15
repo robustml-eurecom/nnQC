@@ -5,7 +5,7 @@
 #   scripts/v2/jz/submit_chain.sh <task> <number of jobs> [extra trainer arguments]
 #
 # Example:
-#   scripts/v2/jz/submit_chain.sh spleen 4 --epochs 5000
+#   scripts/v2/jz/submit_chain.sh spleen 2 --autoencoder-epochs 500 --diffusion-epochs 5000
 #
 # Each job starts after the previous one ends (afterany), and continues from the
 # last checkpoint. When the training is finished, the remaining jobs stop at once.

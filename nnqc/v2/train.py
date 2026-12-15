@@ -3,7 +3,8 @@
 Usage (one task, both stages)::
 
     python -m nnqc.v2.train --task spleen --output-dir runs_v2/spleen \\
-        --maisi-checkpoint /path/to/maisi_ct_generative/models/autoencoder.pt --epochs 5000
+        --maisi-checkpoint /path/to/maisi_ct_generative/models/autoencoder.pt \\
+        --autoencoder-epochs 500 --diffusion-epochs 5000
 
 The run continues from ``<output-dir>/<stage>/last.pt``. A finished stage is
 skipped. Thus the same command can run again in each job of a Slurm chain.
@@ -22,6 +23,7 @@ TensorBoard logs go to ``<output-dir>/tensorboard/<stage>``:
 from __future__ import annotations
 
 import argparse
+import math
 import signal
 import sys
 import time
@@ -56,7 +58,8 @@ class TrainingConfig:
     maisi_checkpoint: str | None
     data_root: str | None = None
 
-    epochs: int = 5000
+    autoencoder_epochs: int = 500
+    diffusion_epochs: int = 5000
     seed: int = 0
 
     # Stage 1: mask VAE-GAN
@@ -257,7 +260,9 @@ def validate_autoencoder(
         all_dice.append(dice)
         all_hd95.append(hd95)
 
-        should_visualize = epoch % config.visualization_interval == 0 or epoch == config.epochs
+        should_visualize = (
+            epoch % config.visualization_interval == 0 or epoch == config.autoencoder_epochs
+        )
         if should_visualize and case_index < config.num_visualized_cases:
             log_volumes(
                 writer,
@@ -293,9 +298,14 @@ def train_autoencoder(config: TrainingConfig, loaders, device: torch.device) -> 
 
     # Models, losses and optimizers
     autoencoder = build_autoencoder(task.num_classes).to(device)
+    # Each discriminator layer halves the volume. A thin patch (ACDC: 16 slices) needs fewer layers,
+    # or the last 4x4x4 kernel is larger than the feature map.
+    patch_size = config.patch_size or task.patch_size
+    num_discriminator_layers = max(1, min(3, int(math.log2(min(patch_size))) - 2))
+
     discriminator = PatchDiscriminator(
         spatial_dims=3,
-        num_layers_d=3,
+        num_layers_d=num_discriminator_layers,
         channels=32,
         in_channels=task.num_classes,
         out_channels=1,
@@ -315,7 +325,7 @@ def train_autoencoder(config: TrainingConfig, loaders, device: torch.device) -> 
     if last_path.is_file():
         checkpoint = torch.load(last_path, map_location=device, weights_only=False)
 
-        if checkpoint["epoch"] >= config.epochs:
+        if checkpoint["epoch"] >= config.autoencoder_epochs:
             tqdm.write(f"[autoencoder] already finished ({checkpoint['epoch']} epochs), skip.")
             writer.close()
             return
@@ -345,7 +355,9 @@ def train_autoencoder(config: TrainingConfig, loaders, device: torch.device) -> 
     autoencoder.train()
     discriminator.train()
     epoch_bar = progress_bar(
-        range(start_epoch + 1, config.epochs + 1), desc=f"{config.task} autoencoder", unit="epoch"
+        range(start_epoch + 1, config.autoencoder_epochs + 1),
+        desc=f"{config.task} autoencoder",
+        unit="epoch",
     )
 
     for epoch in epoch_bar:
@@ -419,7 +431,7 @@ def train_autoencoder(config: TrainingConfig, loaders, device: torch.device) -> 
         writer.add_scalar("train/epoch_seconds", time.time() - epoch_start_time, epoch)
 
         # Validation
-        if epoch % config.validation_interval == 0 or epoch == config.epochs:
+        if epoch % config.validation_interval == 0 or epoch == config.autoencoder_epochs:
             mean_dice = validate_autoencoder(
                 autoencoder, validation_loader, config, writer, epoch, device
             )
@@ -442,7 +454,7 @@ def train_autoencoder(config: TrainingConfig, loaders, device: torch.device) -> 
         )
 
         # Checkpoint
-        is_finished = epoch == config.epochs
+        is_finished = epoch == config.autoencoder_epochs
         if is_finished or epoch % config.checkpoint_interval == 0 or StopRequest.requested:
             save_checkpoint(checkpoint_state(epoch, is_finished), last_path)
             writer.flush()
@@ -631,7 +643,9 @@ def validate_diffusion(
         qc_scores.append(foreground_mean(qc_dice))
         true_scores.append(foreground_mean(true_dice))
 
-        should_visualize = epoch % config.visualization_interval == 0 or epoch == config.epochs
+        should_visualize = (
+            epoch % config.visualization_interval == 0 or epoch == config.diffusion_epochs
+        )
         if should_visualize and case_index < config.num_visualized_cases:
             log_volumes(
                 writer,
@@ -705,7 +719,7 @@ def train_diffusion(config: TrainingConfig, loaders, device: torch.device) -> No
     if last_path.is_file():
         resume_checkpoint = torch.load(last_path, map_location=device, weights_only=False)
 
-        if resume_checkpoint["epoch"] >= config.epochs:
+        if resume_checkpoint["epoch"] >= config.diffusion_epochs:
             tqdm.write(f"[diffusion] already finished ({resume_checkpoint['epoch']} epochs), skip.")
             return
 
@@ -770,7 +784,9 @@ def train_diffusion(config: TrainingConfig, loaders, device: torch.device) -> No
     # Training loop
     ldm.train()
     epoch_bar = progress_bar(
-        range(start_epoch + 1, config.epochs + 1), desc=f"{config.task} diffusion", unit="epoch"
+        range(start_epoch + 1, config.diffusion_epochs + 1),
+        desc=f"{config.task} diffusion",
+        unit="epoch",
     )
 
     for epoch in epoch_bar:
@@ -818,7 +834,7 @@ def train_diffusion(config: TrainingConfig, loaders, device: torch.device) -> No
         writer.add_scalar("train/epoch_seconds", time.time() - epoch_start_time, epoch)
 
         # Validation with the EMA model
-        if epoch % config.validation_interval == 0 or epoch == config.epochs:
+        if epoch % config.validation_interval == 0 or epoch == config.diffusion_epochs:
             mean_dice = validate_diffusion(
                 ema_ldm.module,
                 autoencoder,
@@ -848,7 +864,7 @@ def train_diffusion(config: TrainingConfig, loaders, device: torch.device) -> No
         epoch_bar.set_postfix(mse=f"{loss_sum / num_steps:.4f}", best_dice=f"{best_dice:.4f}")
 
         # Checkpoint
-        is_finished = epoch == config.epochs
+        is_finished = epoch == config.diffusion_epochs
         if is_finished or epoch % config.checkpoint_interval == 0 or StopRequest.requested:
             save_checkpoint(checkpoint_state(epoch, is_finished), last_path)
             writer.flush()
@@ -874,7 +890,9 @@ def parse_arguments() -> TrainingConfig:
         help="MAISI image autoencoder weights. 'none' = random (tests only).",
     )
     parser.add_argument("--data-root", default=None)
-    parser.add_argument("--epochs", type=int, default=5000)
+    parser.add_argument("--autoencoder-epochs", type=int, default=500)
+    parser.add_argument("--diffusion-epochs", type=int, default=5000)
+    parser.add_argument("--adversarial-warmup-epochs", type=int, default=50)
     parser.add_argument(
         "--stages",
         nargs="+",
@@ -913,7 +931,9 @@ def parse_arguments() -> TrainingConfig:
         output_dir=arguments.output_dir,
         maisi_checkpoint=maisi_checkpoint,
         data_root=arguments.data_root,
-        epochs=arguments.epochs,
+        autoencoder_epochs=arguments.autoencoder_epochs,
+        diffusion_epochs=arguments.diffusion_epochs,
+        adversarial_warmup_epochs=arguments.adversarial_warmup_epochs,
         seed=arguments.seed,
         autoencoder_batch_size=arguments.autoencoder_batch_size,
         diffusion_batch_size=arguments.diffusion_batch_size,
@@ -945,10 +965,11 @@ def main() -> None:
         TASKS[config.task] = replace(TASKS[config.task], patch_size=config.patch_size)
 
     # Skip the finished stages before the (slow) data caching.
+    stage_epochs = {"autoencoder": config.autoencoder_epochs, "diffusion": config.diffusion_epochs}
     pending_stages = [
         stage_name
         for stage_name in config.stages
-        if not stage_is_finished(config.output_dir, stage_name, config.epochs)
+        if not stage_is_finished(config.output_dir, stage_name, stage_epochs[stage_name])
     ]
     if not pending_stages:
         tqdm.write("[nnqc.v2] all stages are already finished.")

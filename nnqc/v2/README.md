@@ -62,7 +62,7 @@ Sync the code to `$WORK/nnQC-v2`, then submit a chain of 20 h jobs for each
 task (`vnc@h100`, `qos_gpu_h100-t3`):
 
 ```sh
-scripts/v2/jz/submit_chain.sh spleen 3 --epochs 5000
+scripts/v2/jz/submit_chain.sh spleen 2 --autoencoder-epochs 500 --diffusion-epochs 5000
 ```
 
 Runs go to `$SCRATCH/nnqc/runs_v2/<task>/` (`autoencoder/`, `diffusion/`,
@@ -144,6 +144,10 @@ imports and research workflows were not checked.
 
 ## Change log
 
+- Separate stage lengths: `--autoencoder-epochs` (default 500) and
+  `--diffusion-epochs` (default 5000). The patch discriminator uses fewer
+  layers for thin patches (2 for the 16 slices of ACDC), because 3 layers
+  crashed at the end of the adversarial warm-up.
 - Added the training pipeline (`data.py`, `corruptions.py`, `train.py`,
   `visualize.py`) and the Jean Zay scripts in `scripts/v2/jz/`.
 - Moved the v1 modules to `nnqc/v1/`, the shared QC metrics (`metrics.py`) to
