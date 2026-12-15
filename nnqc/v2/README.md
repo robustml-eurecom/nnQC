@@ -42,7 +42,7 @@ that both versions use are in `nnqc/commons.py`.
     loss (0.01, after 50 epochs). A 3D `PatchDiscriminator` sees softmax
     probabilities. There is no perceptual loss.
   - stage 2, LDM: noise MSE with a DDPM schedule (1000 steps), EMA (0.999),
-    DDIM sampling (10 steps) for validation. The MAISI scan latents are
+    DDIM sampling (5 steps) for validation. The MAISI scan latents are
     computed once at the start of the stage.
   - validation: Dice and HD95 (voxels of the resized patch) for each class,
     QC error |Dice(candidate, generated) - Dice(candidate, real)| and Pearson r,

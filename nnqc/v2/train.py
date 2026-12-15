@@ -74,7 +74,7 @@ class TrainingConfig:
     diffusion_lr: float = 1e-4
     ema_decay: float = 0.999
     num_train_timesteps: int = 1000
-    num_sampling_steps: int = 10
+    num_sampling_steps: int = 5
     sampling_candidate_strength: float = 1.0
     pooled_grid_size: int = 4
     clean_candidate_probability: float = 0.1
@@ -570,7 +570,7 @@ def sample_masks(
     scale_factor: float,
     noise_generator: torch.Generator,
     device: torch.device,
-    num_steps: int = 10,
+    num_steps: int = 5,
     candidate_strength: float = 1.0,
 ) -> torch.Tensor:
     """DDIM sampling of the corrected mask. Return label maps [batch, 1, x, y, z].
@@ -941,7 +941,7 @@ def parse_arguments() -> TrainingConfig:
     parser.add_argument("--checkpoint-interval", type=int, default=10)
     parser.add_argument("--autoencoder-batch-size", type=int, default=4)
     parser.add_argument("--diffusion-batch-size", type=int, default=4)
-    parser.add_argument("--num-sampling-steps", type=int, default=10)
+    parser.add_argument("--num-sampling-steps", type=int, default=5)
     parser.add_argument("--sampling-candidate-strength", type=float, default=1.0)
     parser.add_argument("--pooled-grid-size", type=int, default=4)
     parser.add_argument(
