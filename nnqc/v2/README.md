@@ -1,0 +1,136 @@
+# nnQC v2: 3D models
+
+nnQC v2 is a standalone 3D version of nnQC. Compatibility with the 2D API and
+checkpoints is not required. The 2D files remain in the checkout until their
+removal is approved. The models below are implemented and tested on CPU. The
+training loop, the data pipeline and the sampling loop are not written yet.
+
+## Components
+
+- `autoencoder.py`: `MaskAutoencoder3D`, MONAI `AutoencoderKL` with
+  `spatial_dims=3` on one-hot masks. The latent is 4x smaller in each axis
+  with the default 3 levels. `labels_to_one_hot` converts label maps.
+- `ldm.py`: `MaskLDM3D`, MONAI `DiffusionModelUNet` with `spatial_dims=3` and
+  hybrid conditioning in one call. The candidate mask, resized to the latent
+  grid, is concatenated to the noisy latent. The expert tokens go to
+  cross-attention as `context`. `resize_candidate_to_latent` uses `area` for
+  one-hot masks and `nearest` for label maps, as in nnQC v1.
+- `experts.py`: `TeamOfExperts` concatenates the tokens of its experts in
+  insertion order. To run an ablation, add or remove an expert.
+  - `MaisiAnatomyExpert`: frozen MAISI image encoder. It reads a precomputed
+    `scan_latent` (fast path) or encodes `scan`. It pools each of the 4 latent
+    channels to a `pooled_grid_size ** 3` grid and flattens all values into
+    one token of size `token_dim = 4 * pooled_grid_size ** 3`. The default
+    grid of 4 gives 256. A grid of 1 gives the global average (size 4). It has
+    no trainable parameters. The UNet cross-attention learns its own
+    projection of the context (`to_k`, `to_v`), thus set
+    `context_dim=expert.token_dim` in `MaskLDM3D`.
+  - All tokens must have the same size. Set `OrganNameExpert(context_dim=...)`
+    to the `token_dim` of the scan expert.
+  - `OrganNameExpert`: a trainable MLP on precomputed `organ_embedding`
+    vectors. One token for each organ. It replaces the 2D slice-ratio expert.
+  - `build_maisi_image_encoder`: the MAISI image autoencoder architecture,
+    in float32, with an optional checkpoint.
+- `text_embeddings.py`: `embed_organ_names` gives L2-normalized
+  Qwen3-Embedding-0.6B vectors (1024 values) with last-token pooling. Run it
+  once before training and save the result.
+
+The mask autoencoder and scan image encoder have different roles. The former
+supplies a mask latent for diffusion. The latter supplies anatomy information
+for conditioning. Do not substitute one checkpoint for the other.
+
+## MAISI image encoder notes
+
+- The image checkpoint is `models/autoencoder_v1.pt` in the Hugging Face
+  repo `nvidia/NV-Generate-CT`. It is a plain state dict for the
+  architecture in `build_maisi_image_encoder`. It is not downloaded yet.
+- The MAISI convolutions split the volume into `num_splits` chunks along
+  the first spatial axis. Use `num_splits=1` for volumes smaller than
+  about 64 voxels on that axis. The weights do not change.
+- `nnqc/v1/maisi_vae.py` wraps a different checkpoint for segmentation masks. It
+  is not an image encoder. Its mask encoder uses a stochastic latent.
+- For the MONAI `AutoencoderKlMaisi` interface in the local MONAI checkout,
+  `vae.encode(image)` returns `(mean, standard_deviation)`. The mean is a
+  deterministic latent. `encode_stage_2_inputs` samples instead.
+- The MAISI tutorial clips CT intensities from -1000 to 1000 Hounsfield units
+  and scales them to `[0, 1]`. Match preprocessing to the chosen checkpoint
+  and modality. Do not assume MRI inputs match a CT checkpoint.
+- Freeze the image encoder, exclude its parameters from the optimizer, and
+  keep it in evaluation mode when the parent model enters training mode. Use
+  `torch.no_grad()` for frozen encoding if input gradients are not needed.
+- For a 256**3 scan, the MAISI latent is [4, 64, 64, 64] (4x smaller in each
+  axis). With `pooled_grid_size=4`, each value of the token is the mean of a
+  16**3 latent block. With one token, the attention weight is always 1, thus
+  cross-attention adds the same learned vector at each position.
+- `scripts/v2/plot_organ_embeddings.py --projected-dim <k>` measures how much of
+  the Qwen3 space a k-d organ token keeps (32 names from MSD, ACDC, AMOS).
+  For k = 4: Spearman 0.88 (PCA) and 0.34 (random linear); the left/right
+  adrenal glands almost merge in PCA. For k = 256: 1.00 (PCA) and
+  0.93 ± 0.02 (random linear); no pair collapses.
+- Precomputed features require fixed preprocessing and geometry. Record the
+  checkpoint, transforms, shape, and affine. Keep features aligned with masks.
+- NVIDIA's weights have a separate license from the tutorial code. Review the
+  checkpoint license before use.
+
+## Review before removing code
+
+The following remain review candidates, not confirmed obsolete code. External
+imports and research workflows were not checked.
+
+### Deleted in this step
+
+- `nnqc/presets/` (8 files for cardiac, liver, prostate, and spleen)
+- `configs/` (4 files for prostate and spleen)
+- `scripts/fig_demo_slices.py` (existing static assets under `docs/assets/`
+  were kept)
+
+### Remaining candidates tied to the 2D workflow
+
+- `nnqc/v1/train.py`, `nnqc/v1/evaluate.py`, `nnqc/v1/infer.py`, and `nnqc/v1/xa.py`
+  implement the 2D workflow. The current API and CLI still call them, so their
+  removal also needs changes to the entry points.
+- `nnqc/v1/config.py`, `nnqc/v1/cli.py`, `README.md`, and `tutorials/` still refer
+  to the deleted 2D presets and scripts.
+- `tutorials/` and the current project documentation describe 2D workflows.
+  Review them separately before removing or replacing them.
+
+### Review for possible 3D reuse
+
+- `nnqc/v1/maisi_vae.py` has no in-repository caller. It is a frozen **mask** VAE
+  experiment with task-label mapping limits. It is not a scan image encoder.
+- `nnqc/v1/utils.py` contains uncalled 3D loaders and older corruption helpers.
+  Its other functions support the 2D pipeline. The experimental 3D LDM loader
+  does not crop its MAISI latent with the masks.
+- `nnqc/v1/corruptions.py` targets 2D masks but contains some N-dimensional
+  primitives. `nnqc/commons.py` contains overlap metrics that can work on
+  volumes. Review both before deciding whether to adapt them.
+
+## Change log
+
+- Moved the v1 modules to `nnqc/v1/`, the shared QC metrics (`metrics.py`) to
+  `nnqc/commons.py`, and the v2 scripts to `scripts/v2/`. The top-level
+  `nnqc` API and the `nnqc` command still work (they point to `nnqc.v1`).
+- `MaisiAnatomyExpert` now pools each channel to a grid and flattens it into
+  one token (`pooled_grid_size`, default 4, token size 256). Added
+  `scripts/v2/plot_organ_embeddings.py` to compare organ-name spaces.
+- Simplified `MaisiAnatomyExpert` to a global average pool with no trainable
+  parameters. Removed the token grid, the MLP and the position embedding.
+  `TeamOfExperts` now rejects tokens of different sizes with a clear error.
+- Implemented the 3D mask autoencoder, the hybrid-conditioning LDM, the
+  MAISI anatomy expert, the organ-name expert and the Qwen3 embedding
+  helper. Replaced `tests/v2/test_templates.py` with `tests/v2/test_models.py`
+  (16 tests, 1 opt-in with `NNQC_TEST_QWEN=1`).
+- Deleted the approved 2D preset files (`nnqc/presets/`, `configs/`) and
+  `scripts/fig_demo_slices.py`. Updated `nnqc.config.available_tasks` to
+  check for both JSON files and clarified `nnqc/v2/` variable names.
+- Set the direction to standalone 3D. Compatibility with the 2D API and
+  checkpoints is not required.
+- Added separate 3D model and expert templates on `nnqc-v2`. The model and
+  MAISI expert methods remain for the researcher to implement.
+- Added local CPU tests in `tests/v2/test_templates.py`. The repository ignores
+  `tests/`, so Git will not include those tests without a separate decision.
+  Run them from the repository root with:
+
+  ```sh
+  PYTHONDONTWRITEBYTECODE=1 ../monai_dev/bin/python -m unittest discover -s tests/v2 -v
+  ```
