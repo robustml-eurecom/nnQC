@@ -69,7 +69,9 @@ Runs go to `$SCRATCH/nnqc/runs_v2/<task>/` (`autoencoder/`, `diffusion/`,
 `tensorboard/`, `slurm_logs/`). The data comes from `$WORK/PanQC/datasets`.
 `$SCRATCH` deletes files that nobody reads for 30 days: copy the final
 checkpoints to `$WORK`. To monitor, run `scripts/v2/jz/tensorboard.sh` on
-your own computer and open http://localhost:6006.
+your own computer and open http://localhost:6006. Jean Zay refuses ssh port
+forwarding, thus the script copies the TensorBoard events and Slurm logs to
+`output/v2/jz_runs/` every 2 minutes and runs TensorBoard locally.
 
 ## MAISI image encoder notes
 
