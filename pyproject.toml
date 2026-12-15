@@ -45,7 +45,7 @@ dependencies = [
     "einops>=0.8",
     "tqdm>=4.66",
     # CLIP cross-attention (UniMedCLIP).
-    # NOTE: nnqc/xa.py needs the UniMed-CLIP *fork* of open_clip, not the
+    # NOTE: nnqc/v1/xa.py needs the UniMed-CLIP *fork* of open_clip, not the
     # upstream `open-clip-torch` package - it calls `open_clip.get_mean_std` and
     # passes `inmem=` / `text_encoder_name=` to `create_model_and_transforms`,
     # none of which exist upstream. Install it with:
@@ -75,7 +75,7 @@ metrics = [
 ]
 
 [project.scripts]
-nnqc = "nnqc.cli:main"
+nnqc = "nnqc.v1.cli:main"
 
 [project.urls]
 Repository = "https://github.com/robustml-eurecom/nnQC"

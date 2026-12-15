@@ -74,7 +74,7 @@ def _resolve_record_id(task: str, record_id=None) -> str:
             f"No Zenodo record id known for task {task!r}. Pass it explicitly "
             f"(`nnqc download {task} --record <id>` or download_weights(record_id=...)), "
             "or set the NNQC_ZENODO_RECORD environment variable. Once the deposition "
-            "is published, the id is also added to nnqc.hub.ZENODO_RECORD."
+            "is published, the id is also added to nnqc.v1.hub.ZENODO_RECORD."
         )
     return str(rid)
 

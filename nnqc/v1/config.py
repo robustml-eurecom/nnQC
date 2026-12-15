@@ -85,11 +85,19 @@ def _presets_root():
 
 
 def available_tasks() -> list[str]:
-    """Names of the task presets bundled with the package."""
-    root = _presets_root()
-    if not root.is_dir():
+    """Return the names of bundled task presets that contain both config files."""
+    presets_directory = _presets_root()
+
+    if not presets_directory.is_dir():
         return []
-    return sorted(p.name for p in root.iterdir() if p.is_dir())
+
+    return sorted(
+        task_directory.name
+        for task_directory in presets_directory.iterdir()
+        if task_directory.is_dir()
+        and (task_directory / "config.json").is_file()
+        and (task_directory / "env.json").is_file()
+    )
 
 
 def _preset_paths(task: str):

@@ -24,7 +24,7 @@ slice-ratio embedding so the same 2D model handles apex / mid / base slices.
 ## News
 
 - **2026-08-24** - MCP server released: expose nnQC to MCP-capable agents
-  (`python -m nnqc.mcp_server`). See [MCP server](#mcp-server) below and the
+  (`python -m nnqc.v1.mcp_server`). See [MCP server](#mcp-server) below and the
   [walkthrough demo](docs/mcp_demo.md).
 - **2026-07-10** - Paper accepted at IEEE Transactions on Medical Imaging. 🎉🎊🥳
 - **2025-12-29** - Paper submitted and under review at IEEE TMI.
@@ -96,7 +96,7 @@ snapshot_download("sanbast/nnQC", allow_patterns="weights_prostate/*",
                   local_dir="trained_weights/hf")
 ```
 
-The Zenodo record id is set in `ZENODO_RECORD` in `nnqc/hub.py`. To use a
+The Zenodo record id is set in `ZENODO_RECORD` in `nnqc/v1/hub.py`. To use a
 different record (e.g. a fork's weights), pass the id explicitly:
 
 ```bash
@@ -119,7 +119,7 @@ export NNQC_ZENODO_RECORD=1234567
    where `nnQC_pretrained_weights/` holds one `weights_<task>/` folder per task (`weights_acdc` for cardiac), each containing `autoencoder.pt`, `diffusion_unet.pt`,
    `xa.pt`, `embed.pt` and `scale_factor.txt`.
 3. Publish the deposition and copy its numeric record id.
-4. Either add the id to `ZENODO_RECORD` in `nnqc/hub.py`, or export
+4. Either add the id to `ZENODO_RECORD` in `nnqc/v1/hub.py`, or export
    `NNQC_ZENODO_RECORD=<id>` when downloading.
 5. Mirror the same `weights_<task>/` folders to the Hugging Face model repo
    (`huggingface_hub.upload_folder`) so users can fetch single files without
@@ -180,7 +180,7 @@ nnqc evaluate --task prostate --num-volumes 3 --num-steps 5 --device 0
 
 Use an explicit config pair instead of a preset with
 `--config configs/prostate/config.json --env configs/prostate/env.json`.
-Multi-GPU uses torchrun: `torchrun --nproc_per_node=2 -m nnqc.cli
+Multi-GPU uses torchrun: `torchrun --nproc_per_node=2 -m nnqc.v1.cli
 train-diffusion --task prostate -g 2`.
 
 EMA-smoothed UNet weights are written to `diffusion_unet.pt` (best by val
@@ -265,7 +265,7 @@ nnqc.check(img, mask, task="prostate",
 # (or metric="hd95", which already knows lower-is-better)
 
 # a custom metric class
-from nnqc.metrics import Metric
+from nnqc.commons import Metric
 
 class MyMetric(Metric):
     name = "my_metric"
@@ -284,11 +284,11 @@ slices. From the CLI use `--metric dice|iou|hd95|assd`.
 
 ## MCP server
 
-`nnqc/mcp_server.py` exposes QC to MCP-capable agents (Claude Desktop, Codex,
+`nnqc/v1/mcp_server.py` exposes QC to MCP-capable agents (Claude Desktop, Codex,
 ...) over stdio:
 
 ```bash
-python -m nnqc.mcp_server
+python -m nnqc.v1.mcp_server
 ```
 
 Three tools are registered:
@@ -307,13 +307,13 @@ A minimal client configuration (Claude Desktop style):
   "mcpServers": {
     "nnqc": {
       "command": "python",
-      "args": ["-m", "nnqc.mcp_server"]
+      "args": ["-m", "nnqc.v1.mcp_server"]
     }
   }
 }
 ```
 
-Two caveats: the server needs a GPU (`nnqc/xa.py` is CUDA-only), and **stdout
+Two caveats: the server needs a GPU (`nnqc/v1/xa.py` is CUDA-only), and **stdout
 is the JSON-RPC transport**, so nnqc's own progress prints are redirected to
 stderr. Set `NNQC_MCP_STRICT_STDOUT=1` to make any non-JSON write to stdout
 raise instead of silently corrupting the protocol. A full walkthrough with
@@ -326,24 +326,22 @@ example exchanges is in [docs/mcp_demo.md](docs/mcp_demo.md).
 ```
 nnQC/
 ├── nnqc/                       Importable package
-│   ├── __init__.py             Public API: train_autoencoder/train_diffusion/evaluate
-│   ├── cli.py                  `nnqc` command dispatcher
-│   ├── config.py               JSON + kwargs config resolver, task presets
-│   ├── train.py                Training loops (autoencoder + diffusion)
-│   ├── evaluate.py             DDIM sampling + reconstruction panels
-│   ├── infer.py                check(): one-call QC on a scan + mask pair
-│   ├── hub.py                  download_weights(): fetch checkpoints from Zenodo
-│   ├── metrics.py              Pluggable QC metrics (Dice, IoU, medpy adapters)
-│   ├── xa.py                   CLIPCrossAttentionGrid (UniMedCLIP wrapper)
-│   ├── corruptions.py          Morphologically realistic mask corruptions
-│   ├── utils.py                Dataloaders, transforms, helpers
-│   ├── visualize.py            TensorBoard image helpers
-│   └── presets/                Bundled task configs (shipped in the wheel)
-│       ├── prostate/{config,env}.json
-│       └── spleen/{config,env}.json
-├── configs/                    Editable copies of the presets
-│   ├── prostate/{config,env}.json
-│   └── spleen/{config,env}.json
+│   ├── __init__.py             Public API (lazy): check, train_*, evaluate, metrics
+│   ├── commons.py              QC metrics shared by v1 and v2 (Dice, IoU, medpy adapters)
+│   ├── v1/                     2D LDM of the TMI 2026 paper (released weights)
+│   │   ├── cli.py              `nnqc` command dispatcher
+│   │   ├── config.py           JSON + kwargs config resolver, task presets
+│   │   ├── train.py            Training loops (autoencoder + diffusion)
+│   │   ├── evaluate.py         DDIM sampling + reconstruction panels
+│   │   ├── infer.py            check(): one-call QC on a scan + mask pair
+│   │   ├── hub.py              download_weights(): fetch checkpoints from Zenodo
+│   │   ├── xa.py               CLIPCrossAttentionGrid (UniMedCLIP wrapper)
+│   │   ├── corruptions.py      Morphologically realistic mask corruptions
+│   │   ├── refine.py           Ensembling and slice-wise post-processing
+│   │   ├── mcp_server.py       MCP server (python -m nnqc.v1.mcp_server)
+│   │   └── utils.py            Dataloaders, transforms, helpers
+│   └── v2/                     3D LDM (work in progress, see nnqc/v2/README.md)
+├── scripts/v2/                 v2 helper scripts (embedding plots, Jean Zay jobs)
 ├── tutorials/
 │   └── TUTORIAL.md             End-to-end walkthrough
 ├── pyproject.toml

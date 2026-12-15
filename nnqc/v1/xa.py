@@ -7,7 +7,7 @@ import torch.nn.functional as F
 from open_clip import HFTokenizer, create_model_and_transforms, get_mean_std
 from torch import nn
 
-from nnqc.visualize import visualize_2d_image
+from nnqc.v1.visualize import visualize_2d_image
 
 #import clip
 

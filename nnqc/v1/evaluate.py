@@ -23,9 +23,9 @@ from monai.utils import first, set_determinism
 from torch.amp import autocast
 from torch.utils.tensorboard import SummaryWriter
 
-from nnqc.config import resolve_config
-from nnqc.corruptions import corrupt_ohe_masks_v2
-from nnqc.utils import (
+from nnqc.v1.config import resolve_config
+from nnqc.v1.corruptions import corrupt_ohe_masks_v2
+from nnqc.v1.utils import (
     compute_spacing,
     define_instance,
     load_scale_factor,
@@ -34,7 +34,7 @@ from nnqc.utils import (
     prepare_msd_dataloader,
     resolve_torch_device,
 )
-from nnqc.xa import CLIPCrossAttentionGrid
+from nnqc.v1.xa import CLIPCrossAttentionGrid
 
 
 def evaluate(
@@ -98,7 +98,7 @@ def evaluate(
     ohe = OHE(to_onehot=cfg.num_classes, dim=1)
 
     if auto_download and task is not None:
-        from nnqc.hub import ensure_weights
+        from nnqc.v1.hub import ensure_weights
         ensure_weights(task, cfg.model_dir, record_id=record_id)
 
     autoencoder = define_instance(cfg, "autoencoder_def").to(dev).eval()

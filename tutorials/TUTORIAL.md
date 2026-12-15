@@ -110,7 +110,7 @@ What this stage does each epoch:
 
 1. Samples a batch of *clean* masks, encodes them to the latent space.
 2. Generates a *corrupted* mask via the v2 morphologically-realistic
-   corruption suite (see `nnqc/corruptions.py`).
+   corruption suite (see `nnqc/v1/corruptions.py`).
 3. Computes the cross-attention context: UniMedCLIP image features of the
    scan, fused with a slice-ratio MLP embedding (so the model knows
    apex vs base).

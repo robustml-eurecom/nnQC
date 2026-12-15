@@ -7,9 +7,9 @@ truth.
 
 Run it::
 
-    python -m nnqc.mcp_server                 # stdio transport
+    python -m nnqc.v1.mcp_server                 # stdio transport
 
-**It needs a GPU.** ``nnqc/xa.py`` calls ``.cuda()`` unconditionally, so there
+**It needs a GPU.** ``nnqc/v1/xa.py`` calls ``.cuda()`` unconditionally, so there
 is no CPU path; on Jean Zay run it inside a GPU allocation
 (``slurm/mcp_server.sh``). The model is loaded lazily on the first ``check``
 call and cached, so start-up is instant and the ~1 GB of weights is only paid

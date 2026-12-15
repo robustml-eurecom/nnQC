@@ -39,14 +39,14 @@ from monai.transforms import (
 )
 from monai.utils import set_determinism
 
-from nnqc.config import resolve_config
-from nnqc.utils import (
+from nnqc.v1.config import resolve_config
+from nnqc.v1.utils import (
     define_instance,
     load_scale_factor,
     onehot_conditioning_enabled,
     resolve_torch_device,
 )
-from nnqc.xa import CLIPCrossAttentionGrid
+from nnqc.v1.xa import CLIPCrossAttentionGrid
 
 
 @dataclass
@@ -167,7 +167,7 @@ def check(
         If False, skip mapping the reconstruction back to the input grid
         (faster; ``reconstruction`` will be ``None``).
     """
-    from nnqc.metrics import as_metric
+    from nnqc.commons import as_metric
 
     metric_obj = as_metric(metric)
     cfg = resolve_config(config, env, task, stage="diffusion", overrides=overrides)
@@ -229,7 +229,7 @@ def check(
 
     # --- models (auto-fetch weights from Zenodo if missing) ------------------
     if auto_download and task is not None:
-        from nnqc.hub import ensure_weights
+        from nnqc.v1.hub import ensure_weights
         ensure_weights(task, cfg.model_dir, record_id=record_id)
     autoencoder = define_instance(cfg, "autoencoder_def").to(dev).eval()
     autoencoder.load_state_dict(torch.load(

@@ -101,7 +101,7 @@ def sample_probabilities(
         Shape of the latent for this batch, ``[N, C, h, w]``.
     num_samples
         Noise draws to average over (ensembling). 1 reproduces the single-shot
-        behaviour of ``nnqc.infer.check``.
+        behaviour of ``nnqc.v1.infer.check``.
 
     Returns ``[N, C, H, W]`` probabilities (C = num_classes, or 1 if binary).
     """

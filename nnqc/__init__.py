@@ -1,4 +1,8 @@
-"""nnQC - segmentation quality control with a 2D latent diffusion model.
+"""nnQC - segmentation quality control with a latent diffusion model.
+
+Layout: ``nnqc.v1`` is the 2D model of the TMI 2026 paper, ``nnqc.v2`` is the 3D
+model (work in progress), and ``nnqc.commons`` holds the QC metrics they share.
+The top-level API below is the v1 API.
 
 A trained nnQC model reconstructs a *correct* segmentation mask from a
 *corrupted* one, conditioned on the underlying CT/MR scan. The Dice between the
@@ -26,30 +30,30 @@ from typing import TYPE_CHECKING
 __version__ = "0.1.0"
 
 # Lightweight, torch-free helpers are safe to import eagerly.
-from nnqc.config import available_tasks, resolve_config
+from nnqc.v1.config import available_tasks, resolve_config
 
 # Heavy entry points (pull in torch/monai) are loaded lazily on first access.
 _LAZY = {
-    "train_autoencoder": ("nnqc.train", "train_autoencoder"),
-    "train_diffusion": ("nnqc.train", "train_diffusion"),
-    "evaluate": ("nnqc.evaluate", "evaluate"),
-    "check": ("nnqc.infer", "check"),
-    "QCResult": ("nnqc.infer", "QCResult"),
-    "download_weights": ("nnqc.hub", "download_weights"),
-    "Metric": ("nnqc.metrics", "Metric"),
-    "DiceMetric": ("nnqc.metrics", "DiceMetric"),
-    "IoUMetric": ("nnqc.metrics", "IoUMetric"),
-    "FunctionMetric": ("nnqc.metrics", "FunctionMetric"),
+    "train_autoencoder": ("nnqc.v1.train", "train_autoencoder"),
+    "train_diffusion": ("nnqc.v1.train", "train_diffusion"),
+    "evaluate": ("nnqc.v1.evaluate", "evaluate"),
+    "check": ("nnqc.v1.infer", "check"),
+    "QCResult": ("nnqc.v1.infer", "QCResult"),
+    "download_weights": ("nnqc.v1.hub", "download_weights"),
+    "Metric": ("nnqc.commons", "Metric"),
+    "DiceMetric": ("nnqc.commons", "DiceMetric"),
+    "IoUMetric": ("nnqc.commons", "IoUMetric"),
+    "FunctionMetric": ("nnqc.commons", "FunctionMetric"),
 }
 
 __all__ = ["__version__", "available_tasks", "resolve_config", *_LAZY]
 
 if TYPE_CHECKING:  # for type checkers / IDEs only
-    from nnqc.evaluate import evaluate
-    from nnqc.hub import download_weights
-    from nnqc.infer import QCResult, check
-    from nnqc.metrics import DiceMetric, FunctionMetric, IoUMetric, Metric
-    from nnqc.train import train_autoencoder, train_diffusion
+    from nnqc.commons import DiceMetric, FunctionMetric, IoUMetric, Metric
+    from nnqc.v1.evaluate import evaluate
+    from nnqc.v1.hub import download_weights
+    from nnqc.v1.infer import QCResult, check
+    from nnqc.v1.train import train_autoencoder, train_diffusion
 
 
 def __getattr__(name: str):

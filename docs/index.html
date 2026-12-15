@@ -279,12 +279,12 @@
       nnQC ships an <a href="https://modelcontextprotocol.io">MCP</a> stdio server so AI assistants
       can run QC directly. Three tools: <code>list_tasks</code>, <code>check_mask</code>, <code>explain_qc_score</code>.
     </p>
-    <pre><span class="prompt">$ </span>python -m nnqc.mcp_server</pre>
+    <pre><span class="prompt">$ </span>python -m nnqc.v1.mcp_server</pre>
     <pre>{
   "mcpServers": {
     "nnqc": {
       "command": "python",
-      "args": ["-m", "nnqc.mcp_server"]
+      "args": ["-m", "nnqc.v1.mcp_server"]
     }
   }
 }</pre>

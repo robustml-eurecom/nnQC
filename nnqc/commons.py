@@ -19,7 +19,7 @@ A medpy distance metric (lower is better, needs non-empty masks)::
 
 A custom metric class::
 
-    from nnqc.metrics import Metric
+    from nnqc.commons import Metric
 
     class SurfaceDice(Metric):
         name = "surface_dice"

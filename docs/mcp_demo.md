@@ -2,13 +2,13 @@
 
 This page walks through the nnQC [MCP](https://modelcontextprotocol.io) server:
 how to start it, and what real JSON-RPC exchanges with its three tools look
-like. The server is `nnqc/mcp_server.py`; it needs a GPU (the conditioning
+like. The server is `nnqc/v1/mcp_server.py`; it needs a GPU (the conditioning
 backbone is CUDA-only).
 
 ## Starting the server
 
 ```bash
-python -m nnqc.mcp_server
+python -m nnqc.v1.mcp_server
 ```
 
 The server speaks JSON-RPC over stdio. stdout is reserved for the protocol,
@@ -24,7 +24,7 @@ For a desktop client (Claude Desktop style), register it as:
   "mcpServers": {
     "nnqc": {
       "command": "python",
-      "args": ["-m", "nnqc.mcp_server"]
+      "args": ["-m", "nnqc.v1.mcp_server"]
     }
   }
 }

@@ -15,7 +15,7 @@ from __future__ import annotations
 import argparse
 
 from nnqc import __version__
-from nnqc.config import available_tasks
+from nnqc.v1.config import available_tasks
 
 
 def _add_common(p: argparse.ArgumentParser) -> None:
@@ -117,7 +117,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="download trained weights from Zenodo",
         epilog="The Zenodo record id is read from --record, the "
                "NNQC_ZENODO_RECORD_<TASK> environment variable, or the built-in "
-               "ZENODO_RECORDS map in nnqc/hub.py, in that order.",
+               "ZENODO_RECORDS map in nnqc/v1/hub.py, in that order.",
     )
     p_dl.add_argument("task", help="task name (e.g. prostate)")
     p_dl.add_argument("--record", default=None,
@@ -140,7 +140,7 @@ def main(argv=None) -> int:
         return 0
 
     if args.command == "download":
-        from nnqc.hub import download_weights
+        from nnqc.v1.hub import download_weights
         dest = download_weights(args.task, record_id=args.record, dest=args.dest,
                                 overwrite=args.overwrite)
         print("weights in", dest)
@@ -151,19 +151,19 @@ def main(argv=None) -> int:
     common = dict(config=args.config, env=args.env, task=args.task, device=args.device, seed=args.seed)
 
     if args.command == "train-autoencoder":
-        from nnqc.train import train_autoencoder
+        from nnqc.v1.train import train_autoencoder
         train_autoencoder(gpus=args.gpus, **common, **overrides)
     elif args.command == "train-diffusion":
-        from nnqc.train import train_diffusion
+        from nnqc.v1.train import train_diffusion
         train_diffusion(gpus=args.gpus, **common, **overrides)
     elif args.command == "evaluate":
-        from nnqc.evaluate import evaluate
+        from nnqc.v1.evaluate import evaluate
         evaluate(
             checkpoint=args.checkpoint, num_volumes=args.num_volumes,
             num_steps=args.num_steps, step=args.step, **common, **overrides,
         )
     elif args.command == "check":
-        from nnqc.infer import check
+        from nnqc.v1.infer import check
         result = check(
             args.image, args.mask, metric=args.metric, checkpoint=args.checkpoint,
             num_steps=args.num_steps, return_volume=args.save is not None,

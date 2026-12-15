@@ -8,7 +8,7 @@ Two public functions, usable from a notebook or wrapped by the CLI:
 
 Both accept either a bundled ``task=`` preset or an explicit
 ``config=<path>, env=<path>`` pair, plus keyword overrides for any field
-(see :mod:`nnqc.config`). Execution knobs (``gpus``, ``device``, ``seed``)
+(see :mod:`nnqc.v1.config`). Execution knobs (``gpus``, ``device``, ``seed``)
 are passed separately from model/data hyper-parameters.
 """
 from __future__ import annotations
@@ -32,9 +32,9 @@ from torch.nn import L1Loss, MSELoss
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.tensorboard import SummaryWriter
 
-from nnqc.config import resolve_config
-from nnqc.corruptions import corrupt_ohe_masks_v2, scaled_config
-from nnqc.utils import (
+from nnqc.v1.config import resolve_config
+from nnqc.v1.corruptions import corrupt_ohe_masks_v2, scaled_config
+from nnqc.v1.utils import (
     KL_loss,
     compute_spacing,
     define_instance,
@@ -43,8 +43,8 @@ from nnqc.utils import (
     prepare_msd_dataloader,
     setup_ddp,
 )
-from nnqc.visualize import visualize_2d_image
-from nnqc.xa import CLIPCrossAttentionGrid
+from nnqc.v1.visualize import visualize_2d_image
+from nnqc.v1.xa import CLIPCrossAttentionGrid
 
 
 class EMA:
