@@ -144,6 +144,12 @@ imports and research workflows were not checked.
 
 ## Change log
 
+- Sampling from the candidate (as in SDEdit): `sample_masks(..., num_steps,
+  candidate_strength)`. With a strength below 1, sampling starts from the
+  candidate latent with that level of noise and runs only the last `num_steps`
+  DDIM steps. `--sampling-candidate-strength` sets it for the validation
+  (default 1: from noise). `python -m nnqc.v2.evaluate` compares the settings
+  on a finished run (`scripts/v2/jz/evaluate.slurm`).
 - Separate stage lengths: `--autoencoder-epochs` (default 500) and
   `--diffusion-epochs` (default 5000). The patch discriminator uses fewer
   layers for thin patches (2 for the 16 slices of ACDC), because 3 layers
