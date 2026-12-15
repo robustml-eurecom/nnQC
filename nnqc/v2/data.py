@@ -82,6 +82,16 @@ TASKS: dict[str, TaskSpec] = {
         organ_names=("prostate peripheral zone", "prostate transition zone"),
         image_channel=0,  # T2. MSD channel 1 is ADC. ProstateX has only T2.
     ),
+    # ProstateX alone (PI-CAI, AI-derived HeviAI23 zonal labels), same preprocessing as prostate.
+    "prostatex": TaskSpec(
+        sources=(DataSource("ProstateX_PICAI", "prostatex_*.nii.gz"),),
+        modality="mri",
+        num_classes=3,
+        patch_size=(128, 128, 32),
+        crop_margin=(16, 16, 2),
+        organ_names=("prostate peripheral zone", "prostate transition zone"),
+        image_channel=0,
+    ),
     "cardiac": TaskSpec(
         sources=(DataSource("ACDC", "patient*_frame[0-9][0-9].nii.gz", label_suffix="_gt"),),
         modality="mri",

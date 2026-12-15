@@ -144,6 +144,8 @@ imports and research workflows were not checked.
 
 ## Change log
 
+- New task `prostatex`: the ProstateX cases of PI-CAI alone, with the same
+  preprocessing as `prostate`.
 - LDM training in 2 stages. `reconstruction`: the candidate is the real mask,
   until the generated Dice reaches 0.90 (`--reconstruction-target-dice`) or
   after `--reconstruction-epochs` (5000). `diffusion`: from these weights,
