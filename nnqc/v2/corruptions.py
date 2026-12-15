@@ -219,11 +219,13 @@ def corrupt_labels(
     generator: torch.Generator,
     clean_probability: float = 0.1,
     max_corruptions: int = 3,
+    max_severity: float = 1.0,
 ) -> torch.Tensor:
     """Apply 1 to ``max_corruptions`` random corruptions to one label map [x, y, z].
 
     With probability ``clean_probability`` the mask stays unchanged, so the model
-    also learns that a correct mask needs no change.
+    also learns that a correct mask needs no change. Each severity is uniform in
+    [0, ``max_severity``]. A value above 1 gives larger errors than the training.
     """
     if torch.rand(1, generator=generator).item() < clean_probability:
         return labels
@@ -233,7 +235,7 @@ def corrupt_labels(
 
     for _ in range(num_corruptions):
         corruption_name = CORRUPTION_NAMES[_random_int(0, len(CORRUPTION_NAMES) - 1, generator)]
-        severity = float(torch.rand(1, generator=generator).item())
+        severity = max_severity * float(torch.rand(1, generator=generator).item())
 
         if corruption_name == "erode":
             corrupted = erode_or_dilate(corrupted, severity, generator, dilate=False)

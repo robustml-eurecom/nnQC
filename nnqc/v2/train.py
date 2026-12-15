@@ -75,7 +75,6 @@ class TrainingConfig:
     ema_decay: float = 0.999
     num_train_timesteps: int = 1000
     num_sampling_steps: int = 5
-    sampling_candidate_strength: float = 1.0
     pooled_grid_size: int = 4
     clean_candidate_probability: float = 0.1
 
@@ -480,6 +479,7 @@ def build_noise_schedulers(config: TrainingConfig) -> tuple[DDPMScheduler, DDIMS
     }
     training_scheduler = DDPMScheduler(**schedule)
     sampling_scheduler = DDIMScheduler(**schedule, clip_sample=False)
+    sampling_scheduler.set_timesteps(config.num_sampling_steps)
 
     return training_scheduler, sampling_scheduler
 
@@ -544,21 +544,6 @@ def compute_scale_factor(
     return float(1.0 / torch.cat(latent_samples).std())
 
 
-def sampling_timesteps(
-    sampling_scheduler: DDIMScheduler, num_steps: int, candidate_strength: float
-) -> torch.Tensor:
-    """The DDIM timesteps to run, from the noisiest to the cleanest.
-
-    DDIM computes its step size from the total number of steps. Thus, to run only ``num_steps``
-    steps from the noise level ``candidate_strength``, set a schedule of
-    ``num_steps / candidate_strength`` steps and keep its last ``num_steps``.
-    """
-    total_steps = max(num_steps, round(num_steps / candidate_strength))
-    sampling_scheduler.set_timesteps(total_steps)
-
-    return sampling_scheduler.timesteps[-num_steps:]
-
-
 @torch.no_grad()
 def sample_masks(
     ldm,
@@ -570,31 +555,11 @@ def sample_masks(
     scale_factor: float,
     noise_generator: torch.Generator,
     device: torch.device,
-    num_steps: int = 5,
-    candidate_strength: float = 1.0,
 ) -> torch.Tensor:
-    """DDIM sampling of the corrected mask. Return label maps [batch, 1, x, y, z].
+    """DDIM sampling of the corrected mask, from pure noise. Return label maps [batch, 1, x, y, z]."""
+    latent = torch.randn(latent_shape, generator=noise_generator, device=device)
 
-    With ``candidate_strength`` 1, sampling starts from pure noise. With a value below 1, it
-    starts from the candidate latent with that level of noise (as in SDEdit): the model then
-    only corrects the candidate, in fewer steps.
-    """
-    timesteps = sampling_timesteps(sampling_scheduler, num_steps, candidate_strength)
-    noise = torch.randn(latent_shape, generator=noise_generator, device=device)
-
-    if candidate_strength >= 1.0:
-        latent = noise
-    else:
-        with autocast_context(device):
-            candidate_latent_mean, _candidate_latent_std = autoencoder.encode(candidate_one_hot)
-
-        candidate_latent = candidate_latent_mean.float() * scale_factor
-        start_timestep = torch.full(
-            (latent_shape[0],), int(timesteps[0]), device=device, dtype=torch.long
-        )
-        latent = sampling_scheduler.add_noise(candidate_latent, noise, start_timestep)
-
-    for timestep in timesteps:
+    for timestep in sampling_scheduler.timesteps:
         timestep_batch = torch.full(
             (latent_shape[0],), int(timestep), device=device, dtype=torch.long
         )
@@ -665,8 +630,6 @@ def validate_diffusion(
             scale_factor,
             noise_generator,
             device,
-            num_steps=config.num_sampling_steps,
-            candidate_strength=config.sampling_candidate_strength,
         )
 
         # Quality of the generated mask, against the real mask
@@ -942,7 +905,6 @@ def parse_arguments() -> TrainingConfig:
     parser.add_argument("--autoencoder-batch-size", type=int, default=4)
     parser.add_argument("--diffusion-batch-size", type=int, default=4)
     parser.add_argument("--num-sampling-steps", type=int, default=5)
-    parser.add_argument("--sampling-candidate-strength", type=float, default=1.0)
     parser.add_argument("--pooled-grid-size", type=int, default=4)
     parser.add_argument(
         "--patch-size",
@@ -976,7 +938,6 @@ def parse_arguments() -> TrainingConfig:
         autoencoder_batch_size=arguments.autoencoder_batch_size,
         diffusion_batch_size=arguments.diffusion_batch_size,
         num_sampling_steps=arguments.num_sampling_steps,
-        sampling_candidate_strength=arguments.sampling_candidate_strength,
         pooled_grid_size=arguments.pooled_grid_size,
         validation_interval=arguments.validation_interval,
         visualization_interval=arguments.visualization_interval,

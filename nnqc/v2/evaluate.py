@@ -1,17 +1,13 @@
-"""Compare the sampling settings of a trained nnQC v2 run on its validation cases.
+"""QC correlation of a trained nnQC v2 run, on its validation cases.
 
-For each number of DDIM steps and each candidate strength, the script samples a corrected mask
-for each validation case, then measures the generated mask and the QC score::
+For each validation case, the script makes candidate masks in Dice bins (default: 5 bins from
+0.2 to 0.9), samples a corrected mask for each candidate, and compares the QC score
+Dice(candidate, generated) with the true score Dice(candidate, real)::
 
     python -m nnqc.v2.evaluate --run-dir runs_v2/spleen \\
-        --maisi-checkpoint /path/to/maisi_ct_generative/models/autoencoder.pt \\
-        --num-steps 5 10 --candidate-strengths 1.0 0.75 0.5 0.3
+        --maisi-checkpoint /path/to/maisi_ct_generative/models/autoencoder.pt
 
-A candidate strength of 1 starts from pure noise (as during training). A value below 1 starts
-from the candidate latent with that level of noise, and runs only the last ``num_steps`` steps.
-
-Each case uses the same candidate and the same noise as the validation during training. The
-results go to ``<run-dir>/evaluation/sampling_<checkpoint>.csv``.
+The results go to ``<run-dir>/evaluation/``: one CSV row per candidate, and the correlation plot.
 """
 
 from __future__ import annotations
@@ -22,32 +18,46 @@ import time
 from dataclasses import fields, replace
 from pathlib import Path
 
-import numpy as np
-import torch
-from monai.data import CacheDataset, DataLoader
+import matplotlib
 
-from nnqc.v2.autoencoder import labels_to_one_hot
-from nnqc.v2.corruptions import corrupt_labels
-from nnqc.v2.data import TASKS, build_transforms, find_cases, split_cases
-from nnqc.v2.experts import MaisiAnatomyExpert, TeamOfExperts
-from nnqc.v2.ldm import MaskLDM3D
-from nnqc.v2.train import (
+matplotlib.use("Agg")
+
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+import seaborn as sns  # noqa: E402
+import torch  # noqa: E402
+from monai.data import CacheDataset, DataLoader  # noqa: E402
+from monai.metrics import compute_dice  # noqa: E402
+from scipy.stats import spearmanr  # noqa: E402
+
+from nnqc.v2.autoencoder import labels_to_one_hot  # noqa: E402
+from nnqc.v2.corruptions import corrupt_labels  # noqa: E402
+from nnqc.v2.data import TASKS, build_transforms, find_cases, split_cases  # noqa: E402
+from nnqc.v2.experts import MaisiAnatomyExpert, TeamOfExperts  # noqa: E402
+from nnqc.v2.ldm import MaskLDM3D  # noqa: E402
+from nnqc.v2.train import (  # noqa: E402
     TrainingConfig,
     batch_scan_latents,
     build_autoencoder,
     build_noise_schedulers,
     cache_scan_latents,
-    foreground_mean,
-    mask_metrics,
     sample_masks,
 )
 
+EDGE_COLOR = "#3a3a3a"
+
+
+# ---------------------------------------------------------------------------
+# Run and data
+# ---------------------------------------------------------------------------
+
 
 def load_run(run_dir: Path, checkpoint_name: str, device: torch.device):
-    """Load the training config, the frozen autoencoder and the LDM of one run."""
+    """Load the training config, the frozen autoencoder and the LDM (EMA weights) of one run."""
     last_diffusion_checkpoint = torch.load(
         run_dir / "diffusion" / "last.pt", map_location="cpu", weights_only=False
     )
+
     # Keep only the fields that the current TrainingConfig knows.
     known_fields = {config_field.name for config_field in fields(TrainingConfig)}
     saved_config = {
@@ -59,11 +69,10 @@ def load_run(run_dir: Path, checkpoint_name: str, device: torch.device):
     task = TASKS[config.task]
 
     autoencoder = build_autoencoder(task.num_classes).to(device)
-    autoencoder.load_state_dict(
-        torch.load(run_dir / "autoencoder" / "best.pt", map_location=device, weights_only=False)[
-            "autoencoder"
-        ]
+    autoencoder_checkpoint = torch.load(
+        run_dir / "autoencoder" / "best.pt", map_location=device, weights_only=False
     )
+    autoencoder.load_state_dict(autoencoder_checkpoint["autoencoder"])
     autoencoder.eval()
 
     scan_expert = MaisiAnatomyExpert(pooled_grid_size=config.pooled_grid_size)
@@ -75,7 +84,7 @@ def load_run(run_dir: Path, checkpoint_name: str, device: torch.device):
         context_dim=scan_expert.token_dim,
     ).to(device)
 
-    # best.pt holds the EMA weights. last.pt holds both: use its EMA copy too.
+    # best.pt holds the EMA weights. last.pt holds the EMA copy under "ema_ldm".
     if checkpoint_name == "best":
         ldm_checkpoint = torch.load(
             run_dir / "diffusion" / "best.pt", map_location=device, weights_only=False
@@ -113,27 +122,115 @@ def build_validation_loader(config: TrainingConfig, num_workers: int) -> DataLoa
     return DataLoader(validation_dataset, batch_size=1, shuffle=False, num_workers=0)
 
 
-def summarize(
-    qc_scores: list[float], true_scores: list[float], dice: list, hd95: list
-) -> dict[str, float]:
-    qc_scores_array = np.asarray(qc_scores)
-    true_scores_array = np.asarray(true_scores)
-    valid_cases = np.isfinite(qc_scores_array) & np.isfinite(true_scores_array)
+# ---------------------------------------------------------------------------
+# Candidates in Dice bins
+# ---------------------------------------------------------------------------
 
-    with np.errstate(all="ignore"):
-        generated_dice = float(np.nanmean(np.concatenate(dice)))
-        generated_hd95 = float(np.nanmean(np.concatenate(hd95)))
 
-    return {
-        "generated_dice": generated_dice,
-        "generated_hd95": generated_hd95,
-        "qc_mae": float(
-            np.mean(np.abs(qc_scores_array[valid_cases] - true_scores_array[valid_cases]))
-        ),
-        "qc_pearson": float(
-            np.corrcoef(qc_scores_array[valid_cases], true_scores_array[valid_cases])[0, 1]
-        ),
-    }
+def mean_foreground_dice(
+    predicted_labels: torch.Tensor, reference_labels: torch.Tensor, num_classes: int
+) -> float:
+    """Dice of each foreground class, then the mean over the classes. Inputs are [1, 1, x, y, z]."""
+    class_dice = compute_dice(
+        labels_to_one_hot(predicted_labels, num_classes),
+        labels_to_one_hot(reference_labels, num_classes),
+        include_background=False,
+    )
+
+    return float(torch.nanmean(class_dice.float()))
+
+
+def find_binned_candidates(
+    labels: torch.Tensor,
+    bin_edges: np.ndarray,
+    num_classes: int,
+    generator: torch.Generator,
+    max_attempts: int,
+) -> list[tuple[torch.Tensor, float] | None]:
+    """One candidate for each Dice bin: random corruptions, stronger at each attempt.
+
+    Return, for each bin, (candidate labels [1, 1, x, y, z], true Dice), or None if no attempt
+    reached the bin.
+    """
+    num_bins = len(bin_edges) - 1
+    candidates: list[tuple[torch.Tensor, float] | None] = [None] * num_bins
+
+    for attempt in range(max_attempts):
+        # From the training corruptions (1 corruption, severity up to 1)
+        # to heavy ones (up to 6 corruptions, severity up to 5).
+        difficulty = attempt / max_attempts
+        candidate_labels = corrupt_labels(
+            labels[0, 0],
+            generator,
+            clean_probability=0.0,
+            max_corruptions=1 + round(5 * difficulty),
+            max_severity=1.0 + 4.0 * difficulty,
+        )[None, None]
+
+        true_dice = mean_foreground_dice(candidate_labels, labels, num_classes)
+        bin_index = int(np.searchsorted(bin_edges, true_dice, side="right")) - 1
+
+        if bin_index == num_bins and true_dice == bin_edges[-1]:
+            bin_index = num_bins - 1
+
+        if 0 <= bin_index < num_bins and candidates[bin_index] is None:
+            candidates[bin_index] = (candidate_labels, true_dice)
+
+        if all(candidate is not None for candidate in candidates):
+            break
+
+    return candidates
+
+
+# ---------------------------------------------------------------------------
+# Correlation plot
+# ---------------------------------------------------------------------------
+
+
+def plot_correlation(rows: list[dict], title: str, output_path: Path) -> None:
+    """True Dice against QC score, one dot per candidate, colored by Dice bin."""
+    bin_labels = [f"{row['bin_low']:.2f}-{row['bin_high']:.2f}" for row in rows]
+    bin_order = sorted(set(bin_labels))
+
+    sns.set_theme(style="whitegrid", context="notebook")
+    figure, axis = plt.subplots(figsize=(7.0, 5.5))
+
+    axis.plot([0, 1], [0, 1], linestyle="--", color="#888888", linewidth=1, zorder=1)
+    sns.scatterplot(
+        x=[row["true_dice"] for row in rows],
+        y=[row["qc_score"] for row in rows],
+        hue=bin_labels,
+        hue_order=bin_order,
+        palette=sns.color_palette("pastel", len(bin_order)),
+        s=55,
+        edgecolor=EDGE_COLOR,
+        linewidth=0.9,
+        ax=axis,
+        zorder=2,
+    )
+
+    axis.set_xlim(0, 1)
+    axis.set_ylim(0, 1)
+    axis.set_aspect("equal")
+    axis.set_xlabel("true Dice(candidate, real)")
+    axis.set_ylabel("QC score Dice(candidate, generated)")
+    axis.set_title(title, fontsize=10)
+    axis.legend(
+        title="true Dice bin",
+        loc="center left",
+        bbox_to_anchor=(1.02, 0.5),
+        fontsize=8,
+        title_fontsize=8,
+    )
+
+    figure.tight_layout()
+    figure.savefig(output_path, dpi=200)
+    plt.close(figure)
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
 
 
 @torch.no_grad()
@@ -143,10 +240,11 @@ def main() -> None:
     parser.add_argument("--checkpoint", choices=["best", "last"], default="best")
     parser.add_argument("--data-root", default=None)
     parser.add_argument("--maisi-checkpoint", default=None)
-    parser.add_argument("--num-steps", type=int, nargs="+", default=[5, 10])
-    parser.add_argument(
-        "--candidate-strengths", type=float, nargs="+", default=[1.0, 0.75, 0.5, 0.3]
-    )
+    parser.add_argument("--num-sampling-steps", type=int, default=5)
+    parser.add_argument("--num-bins", type=int, default=5)
+    parser.add_argument("--lowest-dice", type=float, default=0.2)
+    parser.add_argument("--highest-dice", type=float, default=0.9)
+    parser.add_argument("--max-attempts", type=int, default=400)
     parser.add_argument("--num-workers", type=int, default=8)
     arguments = parser.parse_args()
 
@@ -157,13 +255,12 @@ def main() -> None:
     )
 
     # The paths of this computer, not those of the training job
-    maisi_checkpoint = arguments.maisi_checkpoint
-    if maisi_checkpoint == "none":
-        maisi_checkpoint = None
+    maisi_checkpoint = None if arguments.maisi_checkpoint == "none" else arguments.maisi_checkpoint
     config = replace(
         config,
         data_root=arguments.data_root or config.data_root,
         maisi_checkpoint=maisi_checkpoint,
+        num_sampling_steps=arguments.num_sampling_steps,
     )
     if config.patch_size is not None:
         TASKS[config.task] = replace(TASKS[config.task], patch_size=tuple(config.patch_size))
@@ -171,136 +268,133 @@ def main() -> None:
     task = TASKS[config.task]
     print(
         f"[evaluate] task {config.task} | {arguments.checkpoint}.pt of epoch {ldm_epoch}"
-        f" | device {device}"
+        f" | {config.num_sampling_steps} DDIM steps | device {device}"
     )
 
     validation_loader = build_validation_loader(config, arguments.num_workers)
     scan_latents = cache_scan_latents(config, [validation_loader], device)
     _training_scheduler, sampling_scheduler = build_noise_schedulers(config)
 
-    # The same candidates as the validation during training
-    cases = []
-
-    for case_index, batch in enumerate(validation_loader):
-        labels = batch["label"].as_tensor().to(device)
-
-        case_generator = torch.Generator().manual_seed(10_000 + case_index)
-        candidate_labels = corrupt_labels(labels[0, 0], case_generator, clean_probability=0.0)[
-            None, None
-        ]
-
-        true_dice, _true_hd95 = mask_metrics(candidate_labels, labels, task.num_classes)
-
-        cases.append(
-            {
-                "labels": labels,
-                "candidate_labels": candidate_labels,
-                "candidate_one_hot": labels_to_one_hot(candidate_labels, task.num_classes),
-                "context_tokens": team(
-                    {"scan_latent": batch_scan_latents(scan_latents, batch["name"], device)}
-                ),
-                "true_score": float(foreground_mean(true_dice)[0]),
-            }
-        )
-
-    true_scores = [case["true_score"] for case in cases]
-    print(
-        f"[evaluate] {len(cases)} validation cases"
-        f" | mean true Dice(candidate, real) {np.mean(true_scores):.4f}"
-    )
-
-    # Baseline: the candidate itself as the corrected mask (QC score 1 for each case)
-    rows = []
-    baseline_dice, baseline_hd95 = [], []
-
-    for case in cases:
-        dice, hd95 = mask_metrics(case["candidate_labels"], case["labels"], task.num_classes)
-        baseline_dice.append(dice)
-        baseline_hd95.append(hd95)
-
-    baseline = summarize([1.0] * len(cases), true_scores, baseline_dice, baseline_hd95)
-    baseline["qc_pearson"] = float("nan")
-    rows.append(
-        {
-            "setting": "candidate as-is",
-            "num_steps": 0,
-            "candidate_strength": 0.0,
-            "start_timestep": 0,
-            "seconds_per_case": 0.0,
-            **baseline,
-        }
-    )
-
-    # The grid of sampling settings
+    bin_edges = np.linspace(arguments.lowest_dice, arguments.highest_dice, arguments.num_bins + 1)
     latent_channels = autoencoder.latent_channels
 
-    for num_steps in arguments.num_steps:
-        for candidate_strength in arguments.candidate_strengths:
-            qc_scores, generated_dice, generated_hd95 = [], [], []
-            start_time = time.time()
+    rows = []
+    sampling_seconds = 0.0
 
-            for case_index, case in enumerate(cases):
-                latent_size = tuple(
-                    size // autoencoder.downsample_factor for size in case["labels"].shape[2:]
-                )
-                noise_generator = torch.Generator(device=device).manual_seed(20_000 + case_index)
+    for case_index, batch in enumerate(validation_loader):
+        case_name = batch["name"][0]
+        labels = batch["label"].as_tensor().to(device)
 
-                generated_labels = sample_masks(
-                    ldm,
-                    autoencoder,
-                    sampling_scheduler,
-                    case["candidate_one_hot"],
-                    case["context_tokens"],
-                    (1, latent_channels, *latent_size),
-                    scale_factor,
-                    noise_generator,
-                    device,
-                    num_steps=num_steps,
-                    candidate_strength=candidate_strength,
-                )
+        context_tokens = team(
+            {"scan_latent": batch_scan_latents(scan_latents, batch["name"], device)}
+        )
+        latent_size = tuple(size // autoencoder.downsample_factor for size in labels.shape[2:])
 
-                dice, hd95 = mask_metrics(generated_labels, case["labels"], task.num_classes)
-                generated_dice.append(dice)
-                generated_hd95.append(hd95)
+        # Candidates in each Dice bin
+        case_generator = torch.Generator().manual_seed(10_000 + case_index)
+        candidates = find_binned_candidates(
+            labels, bin_edges, task.num_classes, case_generator, arguments.max_attempts
+        )
 
-                qc_dice, _qc_hd95 = mask_metrics(
-                    case["candidate_labels"], generated_labels, task.num_classes
-                )
-                qc_scores.append(float(foreground_mean(qc_dice)[0]))
+        missing_bins = [index for index, candidate in enumerate(candidates) if candidate is None]
+        if missing_bins:
+            print(f"[evaluate] {case_name}: no candidate for the bins {missing_bins}")
 
-            if device.type == "cuda":
-                torch.cuda.synchronize()
-            seconds_per_case = (time.time() - start_time) / len(cases)
+        # One corrected mask and one QC score for each candidate
+        for bin_index, candidate in enumerate(candidates):
+            if candidate is None:
+                continue
 
-            start_from = "noise" if candidate_strength >= 1.0 else "candidate"
-            row = {
-                "setting": f"{num_steps} steps from {start_from}",
-                "num_steps": num_steps,
-                "candidate_strength": candidate_strength,
-                "start_timestep": int(sampling_scheduler.timesteps[-num_steps]),
-                "seconds_per_case": seconds_per_case,
-                **summarize(qc_scores, true_scores, generated_dice, generated_hd95),
-            }
-            rows.append(row)
-
-            print(
-                f"[evaluate] {row['setting']:<26} strength {candidate_strength:.2f}"
-                f" (t={row['start_timestep']:4d}) | generated Dice {row['generated_dice']:.4f}"
-                f" | HD95 {row['generated_hd95']:6.2f} | QC MAE {row['qc_mae']:.4f}"
-                f" | QC r {row['qc_pearson']:6.3f} | {seconds_per_case:.2f} s/case"
+            candidate_labels, true_dice = candidate
+            candidate_one_hot = labels_to_one_hot(candidate_labels, task.num_classes)
+            noise_generator = torch.Generator(device=device).manual_seed(
+                20_000 + 10 * case_index + bin_index
             )
 
-    # Save the table
+            start_time = time.time()
+            generated_labels = sample_masks(
+                ldm,
+                autoencoder,
+                sampling_scheduler,
+                candidate_one_hot,
+                context_tokens,
+                (1, latent_channels, *latent_size),
+                scale_factor,
+                noise_generator,
+                device,
+            )
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            sampling_seconds += time.time() - start_time
+
+            rows.append(
+                {
+                    "case": case_name,
+                    "bin_index": bin_index,
+                    "bin_low": float(bin_edges[bin_index]),
+                    "bin_high": float(bin_edges[bin_index + 1]),
+                    "true_dice": true_dice,
+                    "qc_score": mean_foreground_dice(
+                        candidate_labels, generated_labels, task.num_classes
+                    ),
+                    "generated_dice": mean_foreground_dice(
+                        generated_labels, labels, task.num_classes
+                    ),
+                }
+            )
+
+    # Summary
+    true_scores = np.array([row["true_dice"] for row in rows])
+    qc_scores = np.array([row["qc_score"] for row in rows])
+
+    qc_absolute_error = float(np.mean(np.abs(qc_scores - true_scores)))
+    pearson_correlation = float(np.corrcoef(true_scores, qc_scores)[0, 1])
+    spearman_correlation = float(spearmanr(true_scores, qc_scores).statistic)
+    num_cases = len({row["case"] for row in rows})
+
+    print(
+        f"[evaluate] {num_cases} cases, {len(rows)} candidates"
+        f" | QC MAE {qc_absolute_error:.4f} | Pearson r {pearson_correlation:.3f}"
+        f" | Spearman {spearman_correlation:.3f}"
+        f" | generated Dice {np.mean([row['generated_dice'] for row in rows]):.4f}"
+        f" | {sampling_seconds / len(rows):.2f} s per candidate"
+    )
+
+    for bin_index in range(arguments.num_bins):
+        bin_rows = [row for row in rows if row["bin_index"] == bin_index]
+        if not bin_rows:
+            continue
+
+        bin_true = np.array([row["true_dice"] for row in bin_rows])
+        bin_qc = np.array([row["qc_score"] for row in bin_rows])
+        print(
+            f"[evaluate]   bin {bin_edges[bin_index]:.2f}-{bin_edges[bin_index + 1]:.2f}"
+            f" | {len(bin_rows):3d} candidates | mean true {bin_true.mean():.3f}"
+            f" | mean QC {bin_qc.mean():.3f} | MAE {np.mean(np.abs(bin_qc - bin_true)):.3f}"
+        )
+
+    # Save the table and the plot
     output_dir = arguments.run_dir / "evaluation"
     output_dir.mkdir(exist_ok=True)
-    output_path = output_dir / f"sampling_{arguments.checkpoint}.csv"
+    output_stem = f"qc_correlation_{arguments.checkpoint}_{config.num_sampling_steps}steps"
 
-    with output_path.open("w", newline="") as output_file:
-        csv_writer = csv.DictWriter(output_file, fieldnames=list(rows[0]))
+    csv_path = output_dir / f"{output_stem}.csv"
+    with csv_path.open("w", newline="") as csv_file:
+        csv_writer = csv.DictWriter(csv_file, fieldnames=list(rows[0]))
         csv_writer.writeheader()
         csv_writer.writerows(rows)
 
-    print(f"[evaluate] saved {output_path}")
+    plot_path = output_dir / f"{output_stem}.png"
+    plot_correlation(
+        rows,
+        f"{config.task}, {arguments.checkpoint}.pt (epoch {ldm_epoch}),"
+        f" {config.num_sampling_steps} DDIM steps\n"
+        f"{num_cases} cases, {len(rows)} candidates | MAE {qc_absolute_error:.3f}"
+        f" | r {pearson_correlation:.2f} | Spearman {spearman_correlation:.2f}",
+        plot_path,
+    )
+
+    print(f"[evaluate] saved {csv_path} and {plot_path}")
 
 
 if __name__ == "__main__":
