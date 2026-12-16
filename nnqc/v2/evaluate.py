@@ -1,11 +1,13 @@
-"""QC correlation of a trained nnQC v2 run, on its validation cases.
+"""QC correlation of a trained nnQC v2 run, on its validation cases or on an external test set.
 
-For each validation case, the script makes candidate masks in Dice bins (default: 5 bins from
+For each case, the script makes candidate masks in Dice bins (default: 5 bins from
 0.2 to 0.9), samples a corrected mask for each candidate, and compares the QC score
 Dice(candidate, generated) with the true score Dice(candidate, real)::
 
     python -m nnqc.v2.evaluate --run-dir runs_v2/spleen \\
         --maisi-checkpoint /path/to/maisi_ct_generative/models/autoencoder.pt
+
+Add ``--test-set picai`` for the external PI-CAI test set of the prostate task.
 
 The results go to ``<run-dir>/evaluation/``: one CSV row per candidate, and the correlation plot.
 """
@@ -32,7 +34,14 @@ from scipy.stats import spearmanr  # noqa: E402
 
 from nnqc.v2.autoencoder import labels_to_one_hot  # noqa: E402
 from nnqc.v2.corruptions import corrupt_labels  # noqa: E402
-from nnqc.v2.data import TASKS, build_transforms, find_cases, split_cases  # noqa: E402
+from nnqc.v2.data import (  # noqa: E402
+    TASKS,
+    TEST_SETS,
+    build_transforms,
+    find_cases,
+    find_source_cases,
+    split_cases,
+)
 from nnqc.v2.experts import MaisiAnatomyExpert, TeamOfExperts  # noqa: E402
 from nnqc.v2.ldm import MaskLDM3D  # noqa: E402
 from nnqc.v2.train import (  # noqa: E402
@@ -104,22 +113,35 @@ def load_run(run_dir: Path, checkpoint_name: str, device: torch.device):
     return config, autoencoder, team, ldm, ldm_checkpoint["epoch"], ldm_checkpoint["scale_factor"]
 
 
-def build_validation_loader(config: TrainingConfig, num_workers: int) -> DataLoader:
-    """Only the validation cases, with the same split as the training."""
-    cases = find_cases(config.task, config.data_root)
+def build_evaluation_loader(
+    config: TrainingConfig, test_set: str, num_workers: int, max_cases: int | None
+) -> DataLoader:
+    """The validation cases of the run (same split as the training), or an external test set."""
+    if test_set == "validation":
+        cases = find_cases(config.task, config.data_root)
 
-    if config.max_cases is not None:
-        cases = cases[: config.max_cases]
+        if config.max_cases is not None:
+            cases = cases[: config.max_cases]
 
-    _training_cases, validation_cases = split_cases(cases)
-    validation_dataset = CacheDataset(
-        validation_cases,
-        transform=build_transforms(config.task),
-        cache_rate=1.0,
-        num_workers=num_workers,
+        _training_cases, cases = split_cases(cases)
+
+    else:
+        test_task, test_source = TEST_SETS[test_set]
+        if test_task != config.task:
+            raise ValueError(
+                f"Test set {test_set!r} is for task {test_task!r}, not {config.task!r}."
+            )
+
+        cases = find_source_cases(test_source, config.data_root)
+
+    if max_cases is not None:
+        cases = cases[:max_cases]
+
+    dataset = CacheDataset(
+        cases, transform=build_transforms(config.task), cache_rate=1.0, num_workers=num_workers
     )
 
-    return DataLoader(validation_dataset, batch_size=1, shuffle=False, num_workers=0)
+    return DataLoader(dataset, batch_size=1, shuffle=False, num_workers=0)
 
 
 # ---------------------------------------------------------------------------
@@ -245,6 +267,13 @@ def main() -> None:
     parser.add_argument("--checkpoint", choices=["best", "last"], default="best")
     parser.add_argument("--data-root", default=None)
     parser.add_argument("--maisi-checkpoint", default=None)
+    parser.add_argument(
+        "--test-set",
+        choices=["validation", *TEST_SETS],
+        default="validation",
+        help="The validation cases of the run, or an external test set of data.TEST_SETS.",
+    )
+    parser.add_argument("--max-cases", type=int, default=None)
     parser.add_argument("--num-sampling-steps", type=int, default=5)
     parser.add_argument("--num-bins", type=int, default=5)
     parser.add_argument("--lowest-dice", type=float, default=0.2)
@@ -272,12 +301,15 @@ def main() -> None:
 
     task = TASKS[config.task]
     print(
-        f"[evaluate] task {config.task} | {arguments.checkpoint}.pt of epoch {ldm_epoch}"
+        f"[evaluate] task {config.task} | test set {arguments.test_set}"
+        f" | {arguments.checkpoint}.pt of epoch {ldm_epoch}"
         f" | {config.num_sampling_steps} DDIM steps | device {device}"
     )
 
-    validation_loader = build_validation_loader(config, arguments.num_workers)
-    scan_latents = cache_scan_latents(config, [validation_loader], device)
+    evaluation_loader = build_evaluation_loader(
+        config, arguments.test_set, arguments.num_workers, arguments.max_cases
+    )
+    scan_latents = cache_scan_latents(config, [evaluation_loader], device)
     _training_scheduler, sampling_scheduler = build_noise_schedulers(config)
 
     bin_edges = np.linspace(arguments.lowest_dice, arguments.highest_dice, arguments.num_bins + 1)
@@ -286,7 +318,7 @@ def main() -> None:
     rows = []
     sampling_seconds = 0.0
 
-    for case_index, batch in enumerate(validation_loader):
+    for case_index, batch in enumerate(evaluation_loader):
         case_name = batch["name"][0]
         labels = batch["label"].as_tensor().to(device)
 
@@ -381,7 +413,10 @@ def main() -> None:
     # Save the table and the plot
     output_dir = arguments.run_dir / "evaluation"
     output_dir.mkdir(exist_ok=True)
-    output_stem = f"qc_correlation_{arguments.checkpoint}_{config.num_sampling_steps}steps"
+    output_stem = (
+        f"qc_correlation_{arguments.test_set}_{arguments.checkpoint}"
+        f"_{config.num_sampling_steps}steps"
+    )
 
     csv_path = output_dir / f"{output_stem}.csv"
     with csv_path.open("w", newline="") as csv_file:
@@ -392,7 +427,7 @@ def main() -> None:
     plot_path = output_dir / f"{output_stem}.png"
     plot_correlation(
         rows,
-        f"{config.task}, {arguments.checkpoint}.pt (epoch {ldm_epoch}),"
+        f"{config.task} ({arguments.test_set}), {arguments.checkpoint}.pt (epoch {ldm_epoch}),"
         f" {config.num_sampling_steps} DDIM steps\n"
         f"{num_cases} cases, {len(rows)} candidates | MAE {qc_absolute_error:.3f}"
         f" | r {pearson_correlation:.2f} | Spearman {spearman_correlation:.2f}",

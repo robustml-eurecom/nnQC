@@ -70,7 +70,7 @@ TASKS: dict[str, TaskSpec] = {
     ),
     "prostate": TaskSpec(
         # MSD prostate (expert labels), and ProstateX from PI-CAI (AI-derived zonal labels,
-        # HeviAI23), converted by scripts/v2/jz/prepare_prostatex.py. Both: 1 = PZ, 2 = TZ.
+        # HeviAI23), converted by scripts/v2/jz/prepare_picai.py. Both: 1 = PZ, 2 = TZ.
         sources=(
             DataSource("Task05_Prostate", "prostate_*.nii.gz"),
             DataSource("ProstateX_PICAI", "prostatex_*.nii.gz"),
@@ -82,16 +82,6 @@ TASKS: dict[str, TaskSpec] = {
         organ_names=("prostate peripheral zone", "prostate transition zone"),
         image_channel=0,  # T2. MSD channel 1 is ADC. ProstateX has only T2.
     ),
-    # ProstateX alone (PI-CAI, AI-derived HeviAI23 zonal labels), same preprocessing as prostate.
-    "prostatex": TaskSpec(
-        sources=(DataSource("ProstateX_PICAI", "prostatex_*.nii.gz"),),
-        modality="mri",
-        num_classes=3,
-        patch_size=(128, 128, 32),
-        crop_margin=(16, 16, 2),
-        organ_names=("prostate peripheral zone", "prostate transition zone"),
-        image_channel=0,
-    ),
     "cardiac": TaskSpec(
         sources=(DataSource("ACDC", "patient*_frame[0-9][0-9].nii.gz", label_suffix="_gt"),),
         modality="mri",
@@ -100,6 +90,14 @@ TASKS: dict[str, TaskSpec] = {
         crop_margin=(16, 16, 1),
         organ_names=("right ventricle", "left ventricle myocardium", "left ventricle"),
     ),
+}
+
+
+# External test sets: the labels and preprocessing of their task, never used in training.
+# picai: the PI-CAI cases that are not ProstateX, with AI-derived zonal labels (HeviAI23),
+# converted by scripts/v2/jz/prepare_picai.py --subset others.
+TEST_SETS: dict[str, tuple[str, DataSource]] = {
+    "picai": ("prostate", DataSource("PICAI_test", "picai_*.nii.gz")),
 }
 
 
@@ -127,35 +125,35 @@ def _patient_of(case_name: str) -> str:
     return case_name
 
 
-def find_cases(task_name: str, data_root: str | Path | None = None) -> list[dict[str, str]]:
-    """Return ``[{"name", "image", "label"}, ...]`` for each image that has a label."""
-    task = TASKS[task_name]
+def find_source_cases(source: DataSource, data_root: str | Path | None = None) -> list[dict]:
+    """Return ``[{"name", "image", "label"}, ...]`` for each image of one source with a label."""
     root = Path(data_root or os.environ.get("NNQC_DATA_ROOT", DEFAULT_DATA_ROOT))
+    source_folder = root / source.folder
 
     cases = []
 
-    for source in task.sources:
-        source_folder = root / source.folder
-        source_cases = []
+    for image_path in sorted((source_folder / "imagesTr").glob(source.image_glob)):
+        if image_path.name.startswith("._"):
+            continue
 
-        for image_path in sorted((source_folder / "imagesTr").glob(source.image_glob)):
-            if image_path.name.startswith("._"):
-                continue
+        case_name = _file_stem(image_path)
+        label_path = source_folder / "labelsTr" / f"{case_name}{source.label_suffix}.nii.gz"
 
-            case_name = _file_stem(image_path)
-            label_path = source_folder / "labelsTr" / f"{case_name}{source.label_suffix}.nii.gz"
+        if label_path.is_file():
+            cases.append({"name": case_name, "image": str(image_path), "label": str(label_path)})
 
-            if label_path.is_file():
-                source_cases.append(
-                    {"name": case_name, "image": str(image_path), "label": str(label_path)}
-                )
+    if not cases:
+        raise FileNotFoundError(f"No image-label pairs in {source_folder}.")
 
-        if not source_cases:
-            raise FileNotFoundError(
-                f"No image-label pairs for task {task_name!r} in {source_folder}."
-            )
+    return cases
 
-        cases.extend(source_cases)
+
+def find_cases(task_name: str, data_root: str | Path | None = None) -> list[dict[str, str]]:
+    """All the cases of all the sources of a task (training and validation)."""
+    cases = []
+
+    for source in TASKS[task_name].sources:
+        cases.extend(find_source_cases(source, data_root))
 
     return cases
 
