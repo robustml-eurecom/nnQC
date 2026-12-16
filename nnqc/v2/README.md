@@ -144,6 +144,17 @@ imports and research workflows were not checked.
 
 ## Change log
 
+- Training and sampling use the MONAI `LatentDiffusionInferer` of the branch
+  `9267-hybrid-conditioning` (`concat_condition`): the candidate goes in as
+  concatenated channels and the expert tokens as cross-attention context, in
+  the same call. `nnqc.v2.train` refuses to start with a MONAI without it.
+  On Jean Zay the branch is in `$WORK/MONAI-hybrid` (`NNQC_MONAI_DIR`).
+- `--conditioning image+text`: a `TextImageFusionExpert` adds one token for
+  each organ name. The Qwen3 organ-name embedding is the query of a
+  cross-attention over the 64 tokens of the pooled MAISI scan latent. The
+  embeddings are saved in `nnqc/v2/assets/qwen3_organ_embeddings.pt`
+  (`python -m nnqc.v2.text_embeddings`). The expert trains with the LDM, with
+  its own EMA copy.
 - External test set `picai` for the prostate task: the PI-CAI cases that are
   not ProstateX, with their AI-derived zonal labels (HeviAI23).
   `scripts/v2/jz/prepare_picai.py --subset others` converts them, and

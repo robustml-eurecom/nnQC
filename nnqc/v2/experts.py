@@ -227,6 +227,71 @@ class OrganNameExpert(Expert):
         return self.token_projection(organ_embedding)
 
 
+class TextImageFusionExpert(Expert):
+    """Fuse the organ-name text embeddings with the MAISI scan latent by cross-attention (XA).
+
+    Each organ-name embedding is a query. The keys and values are scan tokens: the MAISI latent
+    pooled to a ``pooled_grid_size ** 3`` grid, one token for each grid position (its latent
+    channels, projected, plus a learned position). Thus each organ token gathers the parts of
+    the scan that match its name. With many scan tokens, the attention weights depend on both
+    the text and the scan (with one token of each, cross-attention cannot fuse them).
+
+    The expert reads ``inputs["scan_latent"]`` [batch, 4, x, y, z] and
+    ``inputs["organ_embedding"]`` [batch, organs, text_dim], and returns one fused token for each
+    organ: [batch, organs, context_dim].
+
+    Args:
+        context_dim: size of each output token.
+        text_dim: size of the text embeddings (1024 for Qwen3-Embedding-0.6B).
+        latent_channels: channels of the MAISI latent.
+        pooled_grid_size: the scan latent is pooled to this grid size along each axis.
+        num_heads: attention heads. ``context_dim`` must be divisible by it.
+    """
+
+    scan_latent_key = "scan_latent"
+    organ_embedding_key = "organ_embedding"
+
+    def __init__(
+        self,
+        context_dim: int,
+        text_dim: int = 1024,
+        latent_channels: int = 4,
+        pooled_grid_size: int = 4,
+        num_heads: int = 8,
+    ) -> None:
+        super().__init__()
+
+        self.pooled_grid_size = pooled_grid_size
+        num_scan_tokens = pooled_grid_size**3
+
+        self.text_projection = nn.Linear(text_dim, context_dim)
+        self.scan_projection = nn.Linear(latent_channels, context_dim)
+        self.scan_position = nn.Parameter(torch.randn(1, num_scan_tokens, context_dim) * 0.02)
+
+        self.cross_attention = nn.MultiheadAttention(context_dim, num_heads, batch_first=True)
+        self.output_norm = nn.LayerNorm(context_dim)
+
+    def forward(self, inputs: Mapping[str, torch.Tensor]) -> torch.Tensor:
+        scan_latent = inputs[self.scan_latent_key].float()
+        organ_embedding = inputs[self.organ_embedding_key].float()
+
+        if organ_embedding.ndim == 2:
+            organ_embedding = organ_embedding.unsqueeze(1)
+
+        # Scan tokens: [batch, grid positions, context_dim]
+        pooled_latent = F.adaptive_avg_pool3d(scan_latent, self.pooled_grid_size)
+        scan_tokens = pooled_latent.flatten(2).transpose(1, 2)
+        scan_tokens = self.scan_projection(scan_tokens) + self.scan_position
+
+        # Organ tokens attend to the scan tokens.
+        organ_tokens = self.text_projection(organ_embedding)
+        attended_scan, _attention_weights = self.cross_attention(
+            query=organ_tokens, key=scan_tokens, value=scan_tokens, need_weights=False
+        )
+
+        return self.output_norm(organ_tokens + attended_scan)
+
+
 # ---------------------------------------------------------------------------
 # Team of experts
 # ---------------------------------------------------------------------------

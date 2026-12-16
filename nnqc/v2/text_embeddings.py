@@ -15,6 +15,7 @@ thus they get no instruction prompt.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from pathlib import Path
 
 import torch
 import torch.nn.functional as F
@@ -69,3 +70,44 @@ def embed_organ_names(
     pooled_embeddings = last_token_pool(model_output.last_hidden_state, tokens["attention_mask"])
 
     return F.normalize(pooled_embeddings.float(), p=2, dim=1).cpu()
+
+
+# ---------------------------------------------------------------------------
+# Precomputed embeddings of the organ names of all tasks
+# ---------------------------------------------------------------------------
+
+DEFAULT_ORGAN_EMBEDDINGS_PATH = Path(__file__).parent / "assets" / "qwen3_organ_embeddings.pt"
+
+
+def load_organ_embeddings(
+    organ_names: Sequence[str], embeddings_path: str | Path | None = None
+) -> torch.Tensor:
+    """Return the saved embeddings [len(organ_names), 1024] of ``organ_names``, in that order."""
+    saved_embeddings = torch.load(
+        embeddings_path or DEFAULT_ORGAN_EMBEDDINGS_PATH, map_location="cpu", weights_only=True
+    )
+
+    missing_names = [name for name in organ_names if name not in saved_embeddings]
+    if missing_names:
+        raise KeyError(
+            f"No saved embedding for {missing_names}. Run python -m nnqc.v2.text_embeddings."
+        )
+
+    return torch.stack([saved_embeddings[name] for name in organ_names])
+
+
+def main() -> None:
+    """Embed the organ names of all the tasks once, and save {name: embedding}."""
+    from nnqc.v2.data import TASKS
+
+    organ_names = sorted({name for task in TASKS.values() for name in task.organ_names})
+    embeddings = embed_organ_names(organ_names)
+
+    DEFAULT_ORGAN_EMBEDDINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(dict(zip(organ_names, embeddings)), DEFAULT_ORGAN_EMBEDDINGS_PATH)
+
+    print(f"saved {len(organ_names)} organ embeddings to {DEFAULT_ORGAN_EMBEDDINGS_PATH}")
+
+
+if __name__ == "__main__":
+    main()

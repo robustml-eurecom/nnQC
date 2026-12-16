@@ -42,14 +42,16 @@ from nnqc.v2.data import (  # noqa: E402
     find_source_cases,
     split_cases,
 )
-from nnqc.v2.experts import MaisiAnatomyExpert, TeamOfExperts  # noqa: E402
 from nnqc.v2.ldm import MaskLDM3D  # noqa: E402
 from nnqc.v2.train import (  # noqa: E402
     TrainingConfig,
-    batch_scan_latents,
     build_autoencoder,
     build_noise_schedulers,
+    build_team,
     cache_scan_latents,
+    context_dim_of,
+    expert_inputs,
+    organ_embeddings_of,
     sample_masks,
 )
 
@@ -84,33 +86,41 @@ def load_run(run_dir: Path, checkpoint_name: str, device: torch.device):
     autoencoder.load_state_dict(autoencoder_checkpoint["autoencoder"])
     autoencoder.eval()
 
-    scan_expert = MaisiAnatomyExpert(pooled_grid_size=config.pooled_grid_size)
-    team = TeamOfExperts({"scan": scan_expert}).to(device)
+    team = build_team(config).to(device)
 
     ldm = MaskLDM3D(
         latent_channels=autoencoder.latent_channels,
         candidate_channels=task.num_classes,
-        context_dim=scan_expert.token_dim,
+        context_dim=context_dim_of(config),
     ).to(device)
 
-    # best.pt holds the EMA weights. last.pt holds the EMA copy under "ema_ldm".
+    # best.pt holds the EMA weights. last.pt holds the EMA copies under "ema_ldm" and "ema_team".
     if checkpoint_name == "best":
         ldm_checkpoint = torch.load(
             run_dir / "diffusion" / "best.pt", map_location=device, weights_only=False
         )
         ldm.load_state_dict(ldm_checkpoint["ldm"])
+        if "team" in ldm_checkpoint:
+            team.load_state_dict(ldm_checkpoint["team"])
     else:
         ldm_checkpoint = last_diffusion_checkpoint
-        ema_weights = {
-            name.removeprefix("module."): weights
-            for name, weights in ldm_checkpoint["ema_ldm"].items()
-            if name.startswith("module.")
-        }
-        ldm.load_state_dict(ema_weights)
+        ldm.load_state_dict(averaged_model_weights(ldm_checkpoint["ema_ldm"]))
+        if "ema_team" in ldm_checkpoint:
+            team.load_state_dict(averaged_model_weights(ldm_checkpoint["ema_team"]))
 
     ldm.eval()
+    team.eval()
 
     return config, autoencoder, team, ldm, ldm_checkpoint["epoch"], ldm_checkpoint["scale_factor"]
+
+
+def averaged_model_weights(averaged_state: dict) -> dict:
+    """The weights of the module inside a saved ``AveragedModel``."""
+    return {
+        name.removeprefix("module."): weights
+        for name, weights in averaged_state.items()
+        if name.startswith("module.")
+    }
 
 
 def build_evaluation_loader(
@@ -303,13 +313,15 @@ def main() -> None:
     print(
         f"[evaluate] task {config.task} | test set {arguments.test_set}"
         f" | {arguments.checkpoint}.pt of epoch {ldm_epoch}"
-        f" | {config.num_sampling_steps} DDIM steps | device {device}"
+        f" | {config.num_sampling_steps} DDIM steps | conditioning {config.conditioning}"
+        f" | device {device}"
     )
 
     evaluation_loader = build_evaluation_loader(
         config, arguments.test_set, arguments.num_workers, arguments.max_cases
     )
     scan_latents = cache_scan_latents(config, [evaluation_loader], device)
+    organ_embeddings = organ_embeddings_of(config)
     _training_scheduler, sampling_scheduler = build_noise_schedulers(config)
 
     bin_edges = np.linspace(arguments.lowest_dice, arguments.highest_dice, arguments.num_bins + 1)
@@ -322,9 +334,7 @@ def main() -> None:
         case_name = batch["name"][0]
         labels = batch["label"].as_tensor().to(device)
 
-        context_tokens = team(
-            {"scan_latent": batch_scan_latents(scan_latents, batch["name"], device)}
-        )
+        context_tokens = team(expert_inputs(scan_latents, batch["name"], organ_embeddings, device))
         latent_size = tuple(size // autoencoder.downsample_factor for size in labels.shape[2:])
 
         # Candidates in each Dice bin

@@ -23,9 +23,14 @@ module purge
 module load arch/h100 pytorch-gpu/py3/2.8.0
 
 export PYTHONUNBUFFERED=1
-export PYTHONPATH="${NNQC_CODE_DIR}"
+# The MONAI branch with hybrid conditioning (LatentDiffusionInferer with concat_condition),
+# before the MONAI of the module.
+NNQC_MONAI_DIR="${NNQC_MONAI_DIR:-${WORK}/MONAI-hybrid}"
+export PYTHONPATH="${NNQC_MONAI_DIR}:${NNQC_CODE_DIR}"
 
 cd "${NNQC_CODE_DIR}"
+
+python -c "import monai; print(f'[slurm] MONAI {monai.__version__} from {monai.__file__}')"
 
 echo "[slurm] job ${SLURM_JOB_ID} on $(hostname), task ${TASK}, code ${NNQC_CODE_DIR}"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader

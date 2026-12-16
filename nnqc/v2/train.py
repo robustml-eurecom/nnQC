@@ -28,6 +28,7 @@ TensorBoard logs go to ``<output-dir>/tensorboard/<stage>``:
 from __future__ import annotations
 
 import argparse
+import inspect
 import math
 import signal
 import sys
@@ -40,6 +41,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from monai.data import DataLoader
+from monai.inferers import LatentDiffusionInferer
 from monai.losses import DiceCELoss, PatchAdversarialLoss
 from monai.metrics import compute_dice, compute_hausdorff_distance
 from monai.networks.nets import PatchDiscriminator
@@ -51,9 +53,23 @@ from tqdm import tqdm
 from nnqc.v2.autoencoder import MaskAutoencoder3D, labels_to_one_hot
 from nnqc.v2.corruptions import corrupt_batch, corrupt_labels
 from nnqc.v2.data import TASKS, build_datasets, build_loaders
-from nnqc.v2.experts import MaisiAnatomyExpert, TeamOfExperts, build_maisi_image_encoder
-from nnqc.v2.ldm import MaskLDM3D
+from nnqc.v2.experts import (
+    MaisiAnatomyExpert,
+    TeamOfExperts,
+    TextImageFusionExpert,
+    build_maisi_image_encoder,
+)
+from nnqc.v2.ldm import MaskLDM3D, resize_candidate_to_latent
+from nnqc.v2.text_embeddings import load_organ_embeddings
 from nnqc.v2.visualize import render_surfaces, side_by_side_mesh, slice_panel
+
+# The hybrid conditioning (candidate as concatenated channels, expert tokens as cross-attention
+# context, in the same call) needs the MONAI branch with ``concat_condition``.
+if "concat_condition" not in inspect.signature(LatentDiffusionInferer.__call__).parameters:
+    raise ImportError(
+        "nnqc.v2 needs the MONAI branch with hybrid conditioning (LatentDiffusionInferer with"
+        " concat_condition). Put that MONAI checkout first on PYTHONPATH."
+    )
 
 
 @dataclass
@@ -84,6 +100,11 @@ class TrainingConfig:
     num_sampling_steps: int = 5
     pooled_grid_size: int = 4
     clean_candidate_probability: float = 0.1
+
+    # Context of the LDM cross-attention. "image": the MAISI scan token only.
+    # "image+text": also one token for each organ name, fused with the scan by cross-attention.
+    conditioning: str = "image"
+    organ_embeddings_path: str | None = None
 
     # Logging and checkpoints
     validation_interval: int = 50
@@ -558,6 +579,48 @@ def compute_scale_factor(
     return float(1.0 / torch.cat(latent_samples).std())
 
 
+def build_team(config: TrainingConfig) -> TeamOfExperts:
+    """The experts that make the cross-attention context of the LDM."""
+    scan_expert = MaisiAnatomyExpert(pooled_grid_size=config.pooled_grid_size)
+    experts = {"scan": scan_expert}
+
+    if config.conditioning == "image+text":
+        experts["text_image_fusion"] = TextImageFusionExpert(
+            context_dim=scan_expert.token_dim, pooled_grid_size=config.pooled_grid_size
+        )
+
+    return TeamOfExperts(experts)
+
+
+def context_dim_of(config: TrainingConfig) -> int:
+    return MaisiAnatomyExpert(pooled_grid_size=config.pooled_grid_size).token_dim
+
+
+def organ_embeddings_of(config: TrainingConfig) -> torch.Tensor | None:
+    """The Qwen3 embeddings [organs, 1024] of the task's organ names, if the context uses text."""
+    if config.conditioning != "image+text":
+        return None
+
+    return load_organ_embeddings(TASKS[config.task].organ_names, config.organ_embeddings_path)
+
+
+def expert_inputs(
+    scan_latents: dict[str, torch.Tensor],
+    case_names,
+    organ_embeddings: torch.Tensor | None,
+    device: torch.device,
+) -> dict[str, torch.Tensor]:
+    """The inputs of the experts for one batch."""
+    scan_latent = batch_scan_latents(scan_latents, case_names, device)
+    inputs = {"scan_latent": scan_latent}
+
+    if organ_embeddings is not None:
+        batch_size = scan_latent.shape[0]
+        inputs["organ_embedding"] = organ_embeddings.to(device).expand(batch_size, -1, -1)
+
+    return inputs
+
+
 @torch.no_grad()
 def sample_masks(
     ldm,
@@ -570,23 +633,27 @@ def sample_masks(
     noise_generator: torch.Generator,
     device: torch.device,
 ) -> torch.Tensor:
-    """DDIM sampling of the corrected mask, from pure noise. Return label maps [batch, 1, x, y, z]."""
-    latent = torch.randn(latent_shape, generator=noise_generator, device=device)
+    """DDIM sampling of the corrected mask, from pure noise. Return label maps [batch, 1, x, y, z].
 
-    for timestep in sampling_scheduler.timesteps:
-        timestep_batch = torch.full(
-            (latent_shape[0],), int(timestep), device=device, dtype=torch.long
-        )
+    The MONAI inferer gives the candidate as concatenated channels and the expert tokens as
+    cross-attention context, in the same call (hybrid conditioning).
+    """
+    inferer = LatentDiffusionInferer(sampling_scheduler, scale_factor=scale_factor)
 
-        with autocast_context(device):
-            predicted_noise = ldm(latent, timestep_batch, candidate_one_hot, context_tokens)
-
-        latent, _predicted_clean_latent = sampling_scheduler.step(
-            predicted_noise.float(), timestep, latent
-        )
+    start_noise = torch.randn(latent_shape, generator=noise_generator, device=device)
+    candidate_at_latent_size = resize_candidate_to_latent(candidate_one_hot, latent_shape[2:])
 
     with autocast_context(device):
-        logits = autoencoder.decode(latent / scale_factor)
+        logits = inferer.sample(
+            input_noise=start_noise,
+            autoencoder_model=autoencoder.network,
+            diffusion_model=ldm.unet,
+            scheduler=sampling_scheduler,
+            conditioning=context_tokens,
+            mode="crossattn",
+            verbose=False,
+            concat_conditioning=candidate_at_latent_size,
+        )
 
     return logits.float().argmax(dim=1, keepdim=True)
 
@@ -605,6 +672,7 @@ def validate_diffusion(
     sampling_scheduler: DDIMScheduler,
     scale_factor: float,
     scan_latents: dict[str, torch.Tensor],
+    organ_embeddings: torch.Tensor | None,
     validation_loader,
     config: TrainingConfig,
     writer: SummaryWriter,
@@ -620,6 +688,7 @@ def validate_diffusion(
     is_reconstruction = stage_name == "reconstruction"
     stage_epochs = config.reconstruction_epochs if is_reconstruction else config.diffusion_epochs
     ldm_for_sampling.eval()
+    team.eval()
 
     generated_dice, generated_hd95 = [], []
     qc_scores, true_scores = [], []
@@ -638,9 +707,7 @@ def validate_diffusion(
 
         candidate_one_hot = labels_to_one_hot(candidate_labels, task.num_classes)
 
-        context_tokens = team(
-            {"scan_latent": batch_scan_latents(scan_latents, batch["name"], device)}
-        )
+        context_tokens = team(expert_inputs(scan_latents, batch["name"], organ_embeddings, device))
 
         latent_size = tuple(size // autoencoder.downsample_factor for size in labels.shape[2:])
         noise_generator = torch.Generator(device=device).manual_seed(20_000 + case_index)
@@ -779,21 +846,36 @@ def train_diffusion(
     )
     autoencoder.eval().requires_grad_(False)
 
-    # Frozen MAISI scan latents, and the experts
+    # Frozen MAISI scan latents and organ embeddings, and the experts. The text-image fusion
+    # expert (if any) trains with the LDM.
     scan_latents = cache_scan_latents(config, loaders, device)
-    scan_expert = MaisiAnatomyExpert(pooled_grid_size=config.pooled_grid_size)
-    team = TeamOfExperts({"scan": scan_expert}).to(device)
+    organ_embeddings = organ_embeddings_of(config)
+    team = build_team(config).to(device)
 
-    # Diffusion model, EMA copy and noise schedulers
+    # Diffusion model, EMA copies and noise schedulers
     ldm = MaskLDM3D(
         latent_channels=autoencoder.latent_channels,
         candidate_channels=task.num_classes,
-        context_dim=scan_expert.token_dim,
+        context_dim=context_dim_of(config),
     ).to(device)
     ema_ldm = AveragedModel(ldm, multi_avg_fn=get_ema_multi_avg_fn(config.ema_decay))
 
-    optimizer = torch.optim.AdamW(ldm.parameters(), lr=config.diffusion_lr, weight_decay=1e-4)
+    # Only the text-image fusion expert has parameters. The image-only team has none.
+    num_team_parameters = sum(parameter.numel() for parameter in team.parameters())
+    team_is_trainable = num_team_parameters > 0
+
+    ema_team = None
+    if team_is_trainable:
+        ema_team = AveragedModel(team, multi_avg_fn=get_ema_multi_avg_fn(config.ema_decay))
+
+    trainable_parameters = list(ldm.parameters()) + list(team.parameters())
+    optimizer = torch.optim.AdamW(trainable_parameters, lr=config.diffusion_lr, weight_decay=1e-4)
     training_scheduler, sampling_scheduler = build_noise_schedulers(config)
+
+    tqdm.write(
+        f"[{stage_name}] conditioning {config.conditioning}"
+        f" ({num_team_parameters:,} trainable expert parameters)"
+    )
 
     # Resume, or start from the reconstruction stage, or compute the latent scale factor once
     start_epoch, best_dice, target_reached = 0, -1.0, False
@@ -802,6 +884,9 @@ def train_diffusion(
     if resume_checkpoint is not None:
         ldm.load_state_dict(resume_checkpoint["ldm"])
         ema_ldm.load_state_dict(resume_checkpoint["ema_ldm"])
+        if team_is_trainable:
+            team.load_state_dict(resume_checkpoint["team"])
+            ema_team.load_state_dict(resume_checkpoint["ema_team"])
         optimizer.load_state_dict(resume_checkpoint["optimizer"])
         start_epoch, best_dice = resume_checkpoint["epoch"], resume_checkpoint["best_dice"]
         scale_factor = resume_checkpoint["scale_factor"]
@@ -815,6 +900,9 @@ def train_diffusion(
         )
         ldm.load_state_dict(reconstruction_checkpoint["ldm"])
         ema_ldm.load_state_dict(reconstruction_checkpoint["ema_ldm"])
+        if team_is_trainable:
+            team.load_state_dict(reconstruction_checkpoint["team"])
+            ema_team.load_state_dict(reconstruction_checkpoint["ema_team"])
         scale_factor = reconstruction_checkpoint["scale_factor"]
         tqdm.write(
             f"[{stage_name}] start from the reconstruction stage"
@@ -827,8 +915,12 @@ def train_diffusion(
     tqdm.write(f"[{stage_name}] latent scale factor {scale_factor:.4f}")
     writer.add_scalar("train/scale_factor", scale_factor, start_epoch)
 
+    # Training through the MONAI inferer: it encodes the real mask, adds the noise, and gives
+    # the candidate as concatenated channels and the expert tokens as cross-attention context.
+    training_inferer = LatentDiffusionInferer(training_scheduler, scale_factor=scale_factor)
+
     def checkpoint_state(completed_epochs: int, finished: bool) -> dict:
-        return {
+        state = {
             "epoch": completed_epochs,
             "finished": finished,
             "target_reached": target_reached,
@@ -840,10 +932,20 @@ def train_diffusion(
             "optimizer": optimizer.state_dict(),
         }
 
+        if team_is_trainable:
+            state["team"] = team.state_dict()
+            state["ema_team"] = ema_team.state_dict()
+
+        return state
+
+    # The EMA experts for the validation, or the parameter-free team itself
+    team_for_sampling = ema_team.module if team_is_trainable else team
+
     corruption_generator = torch.Generator().manual_seed(config.seed + start_epoch)
 
     # Training loop
     ldm.train()
+    team.train()
     epoch_bar = progress_bar(
         range(start_epoch + 1, stage_epochs + 1),
         desc=f"{config.task} {stage_name}",
@@ -857,9 +959,11 @@ def train_diffusion(
         for batch in training_loader:
             labels = batch["label"].as_tensor().to(device)
 
+            batch_size = labels.shape[0]
+            latent_size = tuple(size // autoencoder.downsample_factor for size in labels.shape[2:])
+
             with torch.no_grad():
                 real_one_hot = labels_to_one_hot(labels, task.num_classes)
-                clean_latent = autoencoder.sample_latent(real_one_hot).float() * scale_factor
 
                 if is_reconstruction:
                     candidate_labels = labels
@@ -868,27 +972,41 @@ def train_diffusion(
                         labels, corruption_generator, config.clean_candidate_probability
                     )
                 candidate_one_hot = labels_to_one_hot(candidate_labels, task.num_classes)
-
-                context_tokens = team(
-                    {"scan_latent": batch_scan_latents(scan_latents, batch["name"], device)}
+                candidate_at_latent_size = resize_candidate_to_latent(
+                    candidate_one_hot, latent_size
                 )
 
-            noise = torch.randn_like(clean_latent)
+            noise = torch.randn(
+                (batch_size, autoencoder.latent_channels, *latent_size), device=device
+            )
             timesteps = torch.randint(
-                0, config.num_train_timesteps, (clean_latent.shape[0],), device=device
+                0, config.num_train_timesteps, (batch_size,), device=device
             ).long()
-            noisy_latent = training_scheduler.add_noise(clean_latent, noise, timesteps)
 
             optimizer.zero_grad(set_to_none=True)
 
             with autocast_context(device):
-                predicted_noise = ldm(noisy_latent, timesteps, candidate_one_hot, context_tokens)
+                context_tokens = team(
+                    expert_inputs(scan_latents, batch["name"], organ_embeddings, device)
+                )
+                predicted_noise = training_inferer(
+                    inputs=real_one_hot,
+                    autoencoder_model=autoencoder.network,
+                    diffusion_model=ldm.unet,
+                    noise=noise,
+                    timesteps=timesteps,
+                    condition=context_tokens,
+                    mode="crossattn",
+                    concat_condition=candidate_at_latent_size,
+                )
 
             loss = F.mse_loss(predicted_noise.float(), noise)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(ldm.parameters(), max_norm=1.0)
+            torch.nn.utils.clip_grad_norm_(trainable_parameters, max_norm=1.0)
             optimizer.step()
             ema_ldm.update_parameters(ldm)
+            if team_is_trainable:
+                ema_team.update_parameters(team)
 
             loss_sum += loss.item()
 
@@ -902,10 +1020,11 @@ def train_diffusion(
             mean_dice = validate_diffusion(
                 ema_ldm.module,
                 autoencoder,
-                team,
+                team_for_sampling,
                 sampling_scheduler,
                 scale_factor,
                 scan_latents,
+                organ_embeddings,
                 validation_loader,
                 config,
                 writer,
@@ -918,17 +1037,20 @@ def train_diffusion(
 
             if mean_dice > best_dice:
                 best_dice = mean_dice
-                save_checkpoint(
-                    {
-                        "epoch": epoch,
-                        "best_dice": best_dice,
-                        "scale_factor": scale_factor,
-                        "ldm": ema_ldm.module.state_dict(),
-                    },
-                    stage_dir / "best.pt",
-                )
+                best_state = {
+                    "epoch": epoch,
+                    "best_dice": best_dice,
+                    "scale_factor": scale_factor,
+                    "ldm": ema_ldm.module.state_dict(),
+                }
+                if team_is_trainable:
+                    best_state["team"] = ema_team.module.state_dict()
+
+                save_checkpoint(best_state, stage_dir / "best.pt")
 
         epoch_bar.set_postfix(mse=f"{loss_sum / num_steps:.4f}", best_dice=f"{best_dice:.4f}")
+        ldm.train()
+        team.train()
 
         # Checkpoint
         is_finished = epoch == stage_epochs or target_reached
@@ -986,6 +1108,17 @@ def parse_arguments() -> TrainingConfig:
     parser.add_argument("--autoencoder-batch-size", type=int, default=4)
     parser.add_argument("--diffusion-batch-size", type=int, default=4)
     parser.add_argument("--num-sampling-steps", type=int, default=5)
+    parser.add_argument(
+        "--conditioning",
+        choices=["image", "image+text"],
+        default="image",
+        help="LDM context: the MAISI scan token, or also organ-name tokens fused with the scan.",
+    )
+    parser.add_argument(
+        "--organ-embeddings",
+        default=None,
+        help="Saved Qwen3 organ embeddings (default: nnqc/v2/assets/qwen3_organ_embeddings.pt).",
+    )
     parser.add_argument("--pooled-grid-size", type=int, default=4)
     parser.add_argument(
         "--patch-size",
@@ -1021,6 +1154,8 @@ def parse_arguments() -> TrainingConfig:
         autoencoder_batch_size=arguments.autoencoder_batch_size,
         diffusion_batch_size=arguments.diffusion_batch_size,
         num_sampling_steps=arguments.num_sampling_steps,
+        conditioning=arguments.conditioning,
+        organ_embeddings_path=arguments.organ_embeddings,
         pooled_grid_size=arguments.pooled_grid_size,
         validation_interval=arguments.validation_interval,
         visualization_interval=arguments.visualization_interval,

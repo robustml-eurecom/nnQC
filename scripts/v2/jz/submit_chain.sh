@@ -19,6 +19,7 @@ shift 2
 export NNQC_CODE_DIR="${NNQC_CODE_DIR:-$(pwd)}"
 export NNQC_RUNS_DIR="${NNQC_RUNS_DIR:-${SCRATCH}/nnqc/runs_v2}"
 export NNQC_DATA_ROOT="${NNQC_DATA_ROOT:-${WORK}/PanQC/datasets}"
+export NNQC_MONAI_DIR="${NNQC_MONAI_DIR:-${WORK}/MONAI-hybrid}"
 export NNQC_MAISI_CHECKPOINT="${NNQC_MAISI_CHECKPOINT:-/lustre/fswork/projects/rech/rpv/commun/grace-med/checkpoints/maisi/maisi_ct_generative/models/autoencoder.pt}"
 
 LOG_DIR="${NNQC_RUNS_DIR}/${TASK}/slurm_logs"
