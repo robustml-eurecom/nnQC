@@ -144,6 +144,14 @@ imports and research workflows were not checked.
 
 ## Change log
 
+- Branch `nnqc-v2-bridge`: `--process bridge`, a deterministic variant with no
+  Gaussian noise. The candidate latent is the start point. The LDM learns the
+  velocity `z_real - z_candidate` on the path
+  `z_t = (1 - t) z_candidate + t z_real` (cold diffusion, InDI, rectified flow
+  between data points), with the same hybrid conditioning. Sampling: a few
+  Euler steps from the candidate latent (`--num-sampling-steps`, 1 is
+  allowed). There is no reconstruction stage: a clean candidate gives a path
+  of length 0.
 - New task `spleen_amos` (CT): MSD Task09_Spleen (41 cases) and AMOS22 CT
   (label 1), with the public test labels of both. The task `spleen` stays MSD
   only, so the validation split of its runs does not change. `TEST_SETS` now

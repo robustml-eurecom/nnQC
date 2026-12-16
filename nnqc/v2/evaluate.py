@@ -51,8 +51,8 @@ from nnqc.v2.train import (  # noqa: E402
     cache_scan_latents,
     context_dim_of,
     expert_inputs,
+    generate_masks,
     organ_embeddings_of,
-    sample_masks,
 )
 
 EDGE_COLOR = "#3a3a3a"
@@ -121,6 +121,11 @@ def averaged_model_weights(averaged_state: dict) -> dict:
         for name, weights in averaged_state.items()
         if name.startswith("module.")
     }
+
+
+def step_kind_of(config: TrainingConfig) -> str:
+    """The name of the sampling steps: Euler steps for the bridge, DDIM steps for the diffusion."""
+    return "Euler" if config.process == "bridge" else "DDIM"
 
 
 def build_evaluation_loader(
@@ -318,7 +323,8 @@ def main() -> None:
     print(
         f"[evaluate] task {config.task} | test set {arguments.test_set}"
         f" | {arguments.checkpoint}.pt of epoch {ldm_epoch}"
-        f" | {config.num_sampling_steps} DDIM steps | conditioning {config.conditioning}"
+        f" | {config.num_sampling_steps} {step_kind_of(config)} steps"
+        f" | conditioning {config.conditioning}"
         f" | device {device}"
     )
 
@@ -364,7 +370,8 @@ def main() -> None:
             )
 
             start_time = time.time()
-            generated_labels = sample_masks(
+            generated_labels = generate_masks(
+                config,
                 ldm,
                 autoencoder,
                 sampling_scheduler,
@@ -443,7 +450,7 @@ def main() -> None:
     plot_correlation(
         rows,
         f"{config.task} ({arguments.test_set}), {arguments.checkpoint}.pt (epoch {ldm_epoch}),"
-        f" {config.num_sampling_steps} DDIM steps\n"
+        f" {config.num_sampling_steps} {step_kind_of(config)} steps\n"
         f"{num_cases} cases, {len(rows)} candidates | MAE {qc_absolute_error:.3f}"
         f" | r {pearson_correlation:.2f} | Spearman {spearman_correlation:.2f}",
         plot_path,

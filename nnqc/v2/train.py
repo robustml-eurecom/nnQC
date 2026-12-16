@@ -5,6 +5,16 @@
    Dice reaches ``--reconstruction-target-dice`` (0.90), or after ``--reconstruction-epochs``.
 3. ``diffusion``: the LDM, from the reconstruction weights, with corrupted candidates.
 
+Two processes for the LDM (``--process``):
+
+- ``diffusion``: DDPM training, DDIM sampling from Gaussian noise.
+- ``bridge``: deterministic, no noise. The candidate latent is the start point, and the model
+  learns the velocity ``z_real - z_candidate`` on the straight path
+  ``z_t = (1 - t) * z_candidate + t * z_real`` (cold diffusion, InDI, rectified flow between two
+  data points). Sampling follows the predicted velocity from the candidate latent with a few
+  Euler steps. The ``reconstruction`` stage is skipped: with a clean candidate the path has
+  length 0 and the target is 0.
+
 Usage (one task, all stages)::
 
     python -m nnqc.v2.train --task spleen --output-dir runs_v2/spleen \\
@@ -98,6 +108,7 @@ class TrainingConfig:
     ema_decay: float = 0.999
     num_train_timesteps: int = 1000
     num_sampling_steps: int = 5
+    process: str = "diffusion"  # or "bridge" (deterministic, from the candidate latent)
     pooled_grid_size: int = 4
     clean_candidate_probability: float = 0.1
 
@@ -658,6 +669,87 @@ def sample_masks(
     return logits.float().argmax(dim=1, keepdim=True)
 
 
+def encode_scaled_latent(
+    autoencoder: MaskAutoencoder3D, one_hot_mask: torch.Tensor, scale_factor: float
+) -> torch.Tensor:
+    """The latent mean of a mask, times the scale factor (no sampling: the bridge is deterministic)."""
+    latent_mean, _latent_std = autoencoder.encode(one_hot_mask)
+    return latent_mean.float() * scale_factor
+
+
+def bridge_timesteps(bridge_time: torch.Tensor, config: TrainingConfig) -> torch.Tensor:
+    """Bridge time in [0, 1] -> the timestep scale of the UNet embedding, [0, num_train_timesteps]."""
+    return bridge_time * config.num_train_timesteps
+
+
+@torch.no_grad()
+def bridge_sample_masks(
+    ldm,
+    autoencoder: MaskAutoencoder3D,
+    candidate_one_hot: torch.Tensor,
+    context_tokens: torch.Tensor,
+    scale_factor: float,
+    config: TrainingConfig,
+    device: torch.device,
+) -> torch.Tensor:
+    """Deterministic bridge sampling. Return label maps [batch, 1, x, y, z].
+
+    Start at the candidate latent (the only "noise"), then follow the predicted velocity to
+    the corrected latent with ``num_sampling_steps`` Euler steps from t = 0 to t = 1.
+    """
+    with autocast_context(device):
+        latent = encode_scaled_latent(autoencoder, candidate_one_hot, scale_factor)
+
+    batch_size = latent.shape[0]
+    step_size = 1.0 / config.num_sampling_steps
+
+    for step_index in range(config.num_sampling_steps):
+        bridge_time = torch.full((batch_size,), step_index * step_size, device=device)
+
+        with autocast_context(device):
+            velocity = ldm(
+                latent, bridge_timesteps(bridge_time, config), candidate_one_hot, context_tokens
+            )
+
+        latent = latent + step_size * velocity.float()
+
+    with autocast_context(device):
+        logits = autoencoder.decode(latent / scale_factor)
+
+    return logits.float().argmax(dim=1, keepdim=True)
+
+
+def generate_masks(
+    config: TrainingConfig,
+    ldm,
+    autoencoder: MaskAutoencoder3D,
+    sampling_scheduler: DDIMScheduler,
+    candidate_one_hot: torch.Tensor,
+    context_tokens: torch.Tensor,
+    latent_shape: tuple[int, ...],
+    scale_factor: float,
+    noise_generator: torch.Generator,
+    device: torch.device,
+) -> torch.Tensor:
+    """The corrected masks of the process of the run: DDIM from noise, or the bridge."""
+    if config.process == "bridge":
+        return bridge_sample_masks(
+            ldm, autoencoder, candidate_one_hot, context_tokens, scale_factor, config, device
+        )
+
+    return sample_masks(
+        ldm,
+        autoencoder,
+        sampling_scheduler,
+        candidate_one_hot,
+        context_tokens,
+        latent_shape,
+        scale_factor,
+        noise_generator,
+        device,
+    )
+
+
 def foreground_mean(values: np.ndarray) -> np.ndarray:
     """Mean over classes of each case, ignoring NaN."""
     with np.errstate(all="ignore"):
@@ -712,7 +804,8 @@ def validate_diffusion(
         latent_size = tuple(size // autoencoder.downsample_factor for size in labels.shape[2:])
         noise_generator = torch.Generator(device=device).manual_seed(20_000 + case_index)
 
-        generated_labels = sample_masks(
+        generated_labels = generate_masks(
+            config,
             ldm_for_sampling,
             autoencoder,
             sampling_scheduler,
@@ -805,6 +898,41 @@ def validate_diffusion(
     )
 
     return mean_dice
+
+
+def bridge_loss(
+    ldm,
+    team: TeamOfExperts,
+    autoencoder: MaskAutoencoder3D,
+    real_one_hot: torch.Tensor,
+    candidate_one_hot: torch.Tensor,
+    scan_latents: dict[str, torch.Tensor],
+    case_names,
+    organ_embeddings: torch.Tensor | None,
+    scale_factor: float,
+    config: TrainingConfig,
+    device: torch.device,
+) -> torch.Tensor:
+    """MSE between the predicted and the true velocity ``z_real - z_candidate``, at a random
+    point ``z_t = (1 - t) * z_candidate + t * z_real`` of the straight path (no noise)."""
+    with torch.no_grad(), autocast_context(device):
+        real_latent = encode_scaled_latent(autoencoder, real_one_hot, scale_factor)
+        candidate_latent = encode_scaled_latent(autoencoder, candidate_one_hot, scale_factor)
+
+    batch_size = real_latent.shape[0]
+    bridge_time = torch.rand(batch_size, device=device)
+    path_weight = bridge_time.view(batch_size, 1, 1, 1, 1)
+
+    bridge_latent = (1.0 - path_weight) * candidate_latent + path_weight * real_latent
+    target_velocity = real_latent - candidate_latent
+
+    with autocast_context(device):
+        context_tokens = team(expert_inputs(scan_latents, case_names, organ_embeddings, device))
+        predicted_velocity = ldm(
+            bridge_latent, bridge_timesteps(bridge_time, config), candidate_one_hot, context_tokens
+        )
+
+    return F.mse_loss(predicted_velocity.float(), target_velocity)
 
 
 def train_diffusion(
@@ -976,31 +1104,46 @@ def train_diffusion(
                     candidate_one_hot, latent_size
                 )
 
-            noise = torch.randn(
-                (batch_size, autoencoder.latent_channels, *latent_size), device=device
-            )
-            timesteps = torch.randint(
-                0, config.num_train_timesteps, (batch_size,), device=device
-            ).long()
-
             optimizer.zero_grad(set_to_none=True)
 
-            with autocast_context(device):
-                context_tokens = team(
-                    expert_inputs(scan_latents, batch["name"], organ_embeddings, device)
+            if config.process == "bridge":
+                loss = bridge_loss(
+                    ldm,
+                    team,
+                    autoencoder,
+                    real_one_hot,
+                    candidate_one_hot,
+                    scan_latents,
+                    batch["name"],
+                    organ_embeddings,
+                    scale_factor,
+                    config,
+                    device,
                 )
-                predicted_noise = training_inferer(
-                    inputs=real_one_hot,
-                    autoencoder_model=autoencoder.network,
-                    diffusion_model=ldm.unet,
-                    noise=noise,
-                    timesteps=timesteps,
-                    condition=context_tokens,
-                    mode="crossattn",
-                    concat_condition=candidate_at_latent_size,
+            else:
+                noise = torch.randn(
+                    (batch_size, autoencoder.latent_channels, *latent_size), device=device
                 )
+                timesteps = torch.randint(
+                    0, config.num_train_timesteps, (batch_size,), device=device
+                ).long()
 
-            loss = F.mse_loss(predicted_noise.float(), noise)
+                with autocast_context(device):
+                    context_tokens = team(
+                        expert_inputs(scan_latents, batch["name"], organ_embeddings, device)
+                    )
+                    predicted_noise = training_inferer(
+                        inputs=real_one_hot,
+                        autoencoder_model=autoencoder.network,
+                        diffusion_model=ldm.unet,
+                        noise=noise,
+                        timesteps=timesteps,
+                        condition=context_tokens,
+                        mode="crossattn",
+                        concat_condition=candidate_at_latent_size,
+                    )
+
+                loss = F.mse_loss(predicted_noise.float(), noise)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(trainable_parameters, max_norm=1.0)
             optimizer.step()
@@ -1012,7 +1155,8 @@ def train_diffusion(
 
         # Epoch logging
         num_steps = max(1, len(training_loader))
-        writer.add_scalar("train/noise_mse_loss", loss_sum / num_steps, epoch)
+        loss_name = "velocity_mse_loss" if config.process == "bridge" else "noise_mse_loss"
+        writer.add_scalar(f"train/{loss_name}", loss_sum / num_steps, epoch)
         writer.add_scalar("train/epoch_seconds", time.time() - epoch_start_time, epoch)
 
         # Validation with the EMA model
@@ -1107,7 +1251,18 @@ def parse_arguments() -> TrainingConfig:
     parser.add_argument("--checkpoint-interval", type=int, default=10)
     parser.add_argument("--autoencoder-batch-size", type=int, default=4)
     parser.add_argument("--diffusion-batch-size", type=int, default=4)
-    parser.add_argument("--num-sampling-steps", type=int, default=5)
+    parser.add_argument(
+        "--num-sampling-steps",
+        type=int,
+        default=5,
+        help="DDIM steps (diffusion) or Euler steps (bridge).",
+    )
+    parser.add_argument(
+        "--process",
+        choices=["diffusion", "bridge"],
+        default="diffusion",
+        help="diffusion: DDIM from Gaussian noise. bridge: deterministic, from the candidate latent.",
+    )
     parser.add_argument(
         "--conditioning",
         choices=["image", "image+text"],
@@ -1154,6 +1309,7 @@ def parse_arguments() -> TrainingConfig:
         autoencoder_batch_size=arguments.autoencoder_batch_size,
         diffusion_batch_size=arguments.diffusion_batch_size,
         num_sampling_steps=arguments.num_sampling_steps,
+        process=arguments.process,
         conditioning=arguments.conditioning,
         organ_embeddings_path=arguments.organ_embeddings,
         pooled_grid_size=arguments.pooled_grid_size,
@@ -1177,10 +1333,20 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     config.output_dir.mkdir(parents=True, exist_ok=True)
 
-    tqdm.write(f"[nnqc.v2] task {config.task} | device {device} | output {config.output_dir}")
+    tqdm.write(
+        f"[nnqc.v2] task {config.task} | process {config.process} | device {device}"
+        f" | output {config.output_dir}"
+    )
 
     if config.patch_size is not None:
         TASKS[config.task] = replace(TASKS[config.task], patch_size=config.patch_size)
+
+    # The bridge has no reconstruction stage: a clean candidate gives a path of length 0.
+    if config.process == "bridge" and "reconstruction" in config.stages:
+        config.stages = [
+            stage_name for stage_name in config.stages if stage_name != "reconstruction"
+        ]
+        tqdm.write("[nnqc.v2] process bridge: no reconstruction stage.")
 
     # Skip the finished stages before the (slow) data caching.
     stage_epochs = {
