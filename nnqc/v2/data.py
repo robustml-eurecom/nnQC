@@ -41,6 +41,8 @@ class DataSource:
     ``label_map`` gives the task label of each source label value, for example ``((6, 1),)`` for
     the liver of AMOS. The values that are not in the map become background. ``None`` keeps the
     labels as they are.
+    ``excluded_cases`` are case names to leave out, for example cases without the organ of the
+    task (an empty label gives an empty crop).
     """
 
     folder: str
@@ -48,6 +50,7 @@ class DataSource:
     label_suffix: str = ""
     splits: tuple[str, ...] = ("Tr",)
     label_map: tuple[tuple[int, int], ...] | None = None
+    excluded_cases: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -85,6 +88,7 @@ TASKS: dict[str, TaskSpec] = {
                 "amos_*.nii.gz",
                 splits=("Tr", "Ts"),
                 label_map=((1, 1),),
+                excluded_cases=("amos_0057", "amos_0115"),  # no spleen
             ),
         ),
         modality="ct",
@@ -197,6 +201,9 @@ def find_source_cases(source: DataSource, data_root: str | Path | None = None) -
                 continue
 
             case_name = _file_stem(image_path)
+            if case_name in source.excluded_cases:
+                continue
+
             label_path = label_folder / f"{case_name}{source.label_suffix}.nii.gz"
 
             if label_path.is_file():
