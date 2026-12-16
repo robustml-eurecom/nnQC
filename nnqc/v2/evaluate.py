@@ -138,11 +138,14 @@ def build_evaluation_loader(
         _training_cases, cases = split_cases(cases)
 
     else:
-        test_task, test_source = TEST_SETS[test_set]
-        if test_task != config.task:
+        source_of_task = TEST_SETS[test_set]
+        if config.task not in source_of_task:
             raise ValueError(
-                f"Test set {test_set!r} is for task {test_task!r}, not {config.task!r}."
+                f"Test set {test_set!r} is for the tasks {sorted(source_of_task)}, "
+                f"not {config.task!r}."
             )
+
+        test_source = source_of_task[config.task]
 
         cases = find_source_cases(test_source, config.data_root)
         test_sources = [test_source]

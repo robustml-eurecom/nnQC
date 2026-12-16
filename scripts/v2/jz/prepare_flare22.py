@@ -5,8 +5,8 @@ Source: ``FLARE22Train.zip`` of the MICCAI FLARE22 challenge (Zenodo record 7860
 Medical Segmentation Decathlon, the organ labels from AbdomenCT-1K.
 
 The zip holds ``FLARE22Train/images/FLARE22_Tr_<id>_0000.nii.gz`` and
-``FLARE22Train/labels/FLARE22_Tr_<id>.nii.gz`` (13 organs, 1 = liver). The labels stay as they
-are: ``data.TEST_SETS["flare"]`` keeps only the liver.
+``FLARE22Train/labels/FLARE22_Tr_<id>.nii.gz`` (13 organs, 1 = liver, 3 = spleen). The labels
+stay as they are: ``data.TEST_SETS["flare"]`` keeps the organ of each task.
 
 Output::
 
@@ -77,8 +77,8 @@ def main() -> None:
         "source": "https://zenodo.org/records/7860267",
         "license": "research use only (images from MSD, labels from AbdomenCT-1K)",
         "modality": {"0": "CT"},
-        "labels": {"0": "background", "1": "liver"},
-        "note": "The labels keep the 13 FLARE22 organs. nnQC v2 keeps only the liver (1).",
+        "labels": {"0": "background", "1": "liver", "3": "spleen"},
+        "note": "The labels keep the 13 FLARE22 organs. nnQC v2 uses 1 (liver) and 3 (spleen).",
         "numTraining": len(case_ids),
         "training": [
             {

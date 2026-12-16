@@ -75,6 +75,24 @@ TASKS: dict[str, TaskSpec] = {
         crop_margin=(16, 16, 4),
         organ_names=("spleen",),
     ),
+    "spleen_amos": TaskSpec(
+        # MSD spleen and AMOS CT (1 = spleen in both), with the public test labels of both.
+        # The task "spleen" stays MSD only, so that the splits of its runs do not change.
+        sources=(
+            DataSource("Task09_Spleen", "spleen_*.nii.gz", splits=("Tr", "Ts")),
+            DataSource(
+                "AMOS22_CT",
+                "amos_*.nii.gz",
+                splits=("Tr", "Ts"),
+                label_map=((1, 1),),
+            ),
+        ),
+        modality="ct",
+        num_classes=2,
+        patch_size=(128, 128, 64),
+        crop_margin=(16, 16, 4),
+        organ_names=("spleen",),
+    ),
     "prostate": TaskSpec(
         # MSD prostate (expert labels), and ProstateX from PI-CAI (AI-derived zonal labels,
         # HeviAI23), converted by scripts/v2/jz/prepare_picai.py. Both: 1 = PZ, 2 = TZ.
@@ -123,14 +141,19 @@ TASKS: dict[str, TaskSpec] = {
 }
 
 
-# External test sets: the labels and preprocessing of their task, never used in training.
+# External test sets, never used in training: {test set: {task: source}}. A test set uses the
+# preprocessing of the task, and the label map of its source for that task.
 # picai: the PI-CAI cases that are not ProstateX, with AI-derived zonal labels (HeviAI23),
 # converted by scripts/v2/jz/prepare_picai.py --subset others.
-# flare: the 50 labeled CT cases of FLARE22 (1 = liver), converted by
+# flare: the 50 labeled CT cases of FLARE22 (1 = liver, 3 = spleen), converted by
 # scripts/v2/jz/prepare_flare22.py.
-TEST_SETS: dict[str, tuple[str, DataSource]] = {
-    "picai": ("prostate", DataSource("PICAI_test", "picai_*.nii.gz")),
-    "flare": ("liver", DataSource("FLARE22", "flare22_*.nii.gz", label_map=((1, 1),))),
+TEST_SETS: dict[str, dict[str, DataSource]] = {
+    "picai": {"prostate": DataSource("PICAI_test", "picai_*.nii.gz")},
+    "flare": {
+        "liver": DataSource("FLARE22", "flare22_*.nii.gz", label_map=((1, 1),)),
+        "spleen_amos": DataSource("FLARE22", "flare22_*.nii.gz", label_map=((3, 1),)),
+        "spleen": DataSource("FLARE22", "flare22_*.nii.gz", label_map=((3, 1),)),
+    },
 }
 
 

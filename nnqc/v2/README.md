@@ -144,6 +144,11 @@ imports and research workflows were not checked.
 
 ## Change log
 
+- New task `spleen_amos` (CT): MSD Task09_Spleen (41 cases) and AMOS22 CT
+  (label 1), with the public test labels of both. The task `spleen` stays MSD
+  only, so the validation split of its runs does not change. `TEST_SETS` now
+  gives one source for each task: `--test-set flare` uses label 1 (liver) for
+  `liver` and label 3 (spleen) for `spleen` and `spleen_amos`.
 - New task `liver` (CT, 1 class): MSD Task03_Liver (131 cases, tumor merged
   into the liver) and AMOS22 CT (300 cases, label 6), with the public test
   labels of both. External test set `flare`: the 50 labeled FLARE22 cases
