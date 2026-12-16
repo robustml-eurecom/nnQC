@@ -36,11 +36,18 @@ class DataSource:
     """One folder in MSD layout (``imagesTr/``, ``labelsTr/``) under the data root.
 
     ``label_suffix`` is added to the image file stem to get the label file name (ACDC uses ``_gt``).
+    ``splits`` are the folder suffixes to read: ``("Tr", "Ts")`` also reads ``imagesTs/`` and
+    ``labelsTs/`` (when the test labels are public).
+    ``label_map`` gives the task label of each source label value, for example ``((6, 1),)`` for
+    the liver of AMOS. The values that are not in the map become background. ``None`` keeps the
+    labels as they are.
     """
 
     folder: str
     image_glob: str
     label_suffix: str = ""
+    splits: tuple[str, ...] = ("Tr",)
+    label_map: tuple[tuple[int, int], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -90,14 +97,40 @@ TASKS: dict[str, TaskSpec] = {
         crop_margin=(16, 16, 1),
         organ_names=("right ventricle", "left ventricle myocardium", "left ventricle"),
     ),
+    "liver": TaskSpec(
+        # MSD liver (1 = liver, 2 = tumor inside the liver) and AMOS CT (6 = liver). The public
+        # test labels of both are used for training too.
+        sources=(
+            DataSource(
+                "Task03_Liver",
+                "liver_*.nii.gz",
+                splits=("Tr", "Ts"),
+                label_map=((1, 1), (2, 1)),
+            ),
+            DataSource(
+                "AMOS22_CT",
+                "amos_*.nii.gz",
+                splits=("Tr", "Ts"),
+                label_map=((6, 1),),
+            ),
+        ),
+        modality="ct",
+        num_classes=2,
+        patch_size=(128, 128, 64),
+        crop_margin=(16, 16, 4),
+        organ_names=("liver",),
+    ),
 }
 
 
 # External test sets: the labels and preprocessing of their task, never used in training.
 # picai: the PI-CAI cases that are not ProstateX, with AI-derived zonal labels (HeviAI23),
 # converted by scripts/v2/jz/prepare_picai.py --subset others.
+# flare: the 50 labeled CT cases of FLARE22 (1 = liver), converted by
+# scripts/v2/jz/prepare_flare22.py.
 TEST_SETS: dict[str, tuple[str, DataSource]] = {
     "picai": ("prostate", DataSource("PICAI_test", "picai_*.nii.gz")),
+    "flare": ("liver", DataSource("FLARE22", "flare22_*.nii.gz", label_map=((1, 1),))),
 }
 
 
@@ -126,21 +159,32 @@ def _patient_of(case_name: str) -> str:
 
 
 def find_source_cases(source: DataSource, data_root: str | Path | None = None) -> list[dict]:
-    """Return ``[{"name", "image", "label"}, ...]`` for each image of one source with a label."""
+    """Return ``[{"name", "image", "label", "source"}, ...]`` for each image with a label."""
     root = Path(data_root or os.environ.get("NNQC_DATA_ROOT", DEFAULT_DATA_ROOT))
     source_folder = root / source.folder
 
     cases = []
 
-    for image_path in sorted((source_folder / "imagesTr").glob(source.image_glob)):
-        if image_path.name.startswith("._"):
-            continue
+    for split in source.splits:
+        image_folder = source_folder / f"images{split}"
+        label_folder = source_folder / f"labels{split}"
 
-        case_name = _file_stem(image_path)
-        label_path = source_folder / "labelsTr" / f"{case_name}{source.label_suffix}.nii.gz"
+        for image_path in sorted(image_folder.glob(source.image_glob)):
+            if image_path.name.startswith("._"):
+                continue
 
-        if label_path.is_file():
-            cases.append({"name": case_name, "image": str(image_path), "label": str(label_path)})
+            case_name = _file_stem(image_path)
+            label_path = label_folder / f"{case_name}{source.label_suffix}.nii.gz"
+
+            if label_path.is_file():
+                cases.append(
+                    {
+                        "name": case_name,
+                        "image": str(image_path),
+                        "label": str(label_path),
+                        "source": source.folder,
+                    }
+                )
 
     if not cases:
         raise FileNotFoundError(f"No image-label pairs in {source_folder}.")
@@ -181,6 +225,37 @@ def split_cases(
 # ---------------------------------------------------------------------------
 
 
+class MapSourceLabels:
+    """Give the labels of each source the values of the task (``DataSource.label_map``).
+
+    It reads and removes the ``source`` key of the case. The sources without a map keep their
+    labels.
+    """
+
+    def __init__(self, sources: Sequence[DataSource]) -> None:
+        self.label_map_of_source = {
+            source.folder: source.label_map for source in sources if source.label_map is not None
+        }
+
+    def __call__(self, data: dict) -> dict:
+        data = dict(data)
+        source_folder = data.pop("source", None)
+        label_map = self.label_map_of_source.get(source_folder)
+
+        if label_map is None:
+            return data
+
+        source_label = data["label"]
+        task_label = source_label.clone()  # keeps the MetaTensor metadata
+        task_label.zero_()
+
+        for source_value, task_value in label_map:
+            task_label[source_label == source_value] = task_value
+
+        data["label"] = task_label
+        return data
+
+
 class SelectImageChannel:
     """Keep one channel of a multi-channel image (for example T2 of MSD prostate)."""
 
@@ -193,13 +268,18 @@ class SelectImageChannel:
         return data
 
 
-def build_transforms(task_name: str) -> Compose:
-    """Load, reorient, scale the intensity to [0, 1], crop to the label and resize."""
+def build_transforms(task_name: str, extra_sources: Sequence[DataSource] = ()) -> Compose:
+    """Load, map the labels, reorient, scale the intensity to [0, 1], crop to the label, resize.
+
+    ``extra_sources`` are the sources that are not in the task, for example a test set, so that
+    their label maps are applied too.
+    """
     task = TASKS[task_name]
 
     transforms = [
         LoadImaged(keys=["image", "label"], image_only=True),
         EnsureChannelFirstd(keys=["image", "label"]),
+        MapSourceLabels([*task.sources, *extra_sources]),
     ]
 
     if task.image_channel is not None:

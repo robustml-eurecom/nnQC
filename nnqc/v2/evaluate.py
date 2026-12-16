@@ -127,6 +127,8 @@ def build_evaluation_loader(
     config: TrainingConfig, test_set: str, num_workers: int, max_cases: int | None
 ) -> DataLoader:
     """The validation cases of the run (same split as the training), or an external test set."""
+    test_sources = []
+
     if test_set == "validation":
         cases = find_cases(config.task, config.data_root)
 
@@ -143,13 +145,13 @@ def build_evaluation_loader(
             )
 
         cases = find_source_cases(test_source, config.data_root)
+        test_sources = [test_source]
 
     if max_cases is not None:
         cases = cases[:max_cases]
 
-    dataset = CacheDataset(
-        cases, transform=build_transforms(config.task), cache_rate=1.0, num_workers=num_workers
-    )
+    transforms = build_transforms(config.task, extra_sources=test_sources)
+    dataset = CacheDataset(cases, transform=transforms, cache_rate=1.0, num_workers=num_workers)
 
     return DataLoader(dataset, batch_size=1, shuffle=False, num_workers=0)
 

@@ -144,6 +144,15 @@ imports and research workflows were not checked.
 
 ## Change log
 
+- New task `liver` (CT, 1 class): MSD Task03_Liver (131 cases, tumor merged
+  into the liver) and AMOS22 CT (300 cases, label 6), with the public test
+  labels of both. External test set `flare`: the 50 labeled FLARE22 cases
+  (label 1), converted by `scripts/v2/jz/prepare_flare22.py`. No FLARE22 scan
+  has the shape and spacing of a training scan.
+- `DataSource.label_map` gives the task labels of each source (the other
+  values become background), and `DataSource.splits` also reads
+  `imagesTs/` and `labelsTs/`. The organ-name embeddings now include "liver".
+
 - Training and sampling use the MONAI `LatentDiffusionInferer` of the branch
   `9267-hybrid-conditioning` (`concat_condition`): the candidate goes in as
   concatenated channels and the expert tokens as cross-attention context, in
