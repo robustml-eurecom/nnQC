@@ -45,7 +45,7 @@ for configuration in ddim_image ddim_fusion bridge_image bridge_fusion; do
     run_dir="${MULTI_RUNS_DIR}/${configuration}/multi_organ"
     mkdir -p "${run_dir}"
 
-    if [[ "${configuration}" != "ddim_image" && ! -e "${run_dir}/autoencoder" ]]; then
+    if [[ "${configuration}" != "ddim_image" && ! -L "${run_dir}/autoencoder" ]]; then
         ln -s "${SHARED_AUTOENCODER}" "${run_dir}/autoencoder"
     fi
 
