@@ -43,6 +43,8 @@ class DataSource:
     labels as they are.
     ``excluded_cases`` are case names to leave out, for example cases without the organ of the
     task (an empty label gives an empty crop).
+    ``modality`` and ``image_channel`` replace the values of the task for this source (a task with
+    CT and MRI sources). ``None`` uses the values of the task.
     """
 
     folder: str
@@ -51,6 +53,8 @@ class DataSource:
     splits: tuple[str, ...] = ("Tr",)
     label_map: tuple[tuple[int, int], ...] | None = None
     excluded_cases: tuple[str, ...] = ()
+    modality: str | None = None
+    image_channel: int | None = None
 
 
 @dataclass(frozen=True)
@@ -68,6 +72,34 @@ class TaskSpec:
     organ_names: tuple[str, ...]
     image_channel: int | None = None
 
+
+# The 50 FLARE22 scans are MSD pancreas scans. These MSD pancreas cases have the shape and spacing
+# of a FLARE22 scan (2 of them by chance), thus they stay out of training: FLARE22 is a test set.
+PANCREAS_CASES_IN_FLARE22 = (
+    "pancreas_001", "pancreas_004", "pancreas_006", "pancreas_015", "pancreas_016",
+    "pancreas_021", "pancreas_024", "pancreas_029", "pancreas_049", "pancreas_055",
+    "pancreas_056", "pancreas_067", "pancreas_089", "pancreas_091", "pancreas_094",
+    "pancreas_095", "pancreas_096", "pancreas_100", "pancreas_101", "pancreas_102",
+    "pancreas_104", "pancreas_105", "pancreas_107", "pancreas_109", "pancreas_119",
+    "pancreas_120", "pancreas_125", "pancreas_175", "pancreas_224", "pancreas_227",
+    "pancreas_231", "pancreas_241", "pancreas_242", "pancreas_244", "pancreas_246",
+    "pancreas_253", "pancreas_254", "pancreas_256", "pancreas_258", "pancreas_264",
+    "pancreas_278", "pancreas_286", "pancreas_287", "pancreas_292", "pancreas_300",
+    "pancreas_302", "pancreas_303", "pancreas_304", "pancreas_308", "pancreas_309",
+    "pancreas_311", "pancreas_313",
+)  # fmt: skip
+
+# The shared label space of the multi_organ task (0 = background).
+MULTI_ORGAN_NAMES = (
+    "spleen",
+    "liver",
+    "pancreas",
+    "prostate peripheral zone",
+    "prostate transition zone",
+    "right ventricle",
+    "left ventricle myocardium",
+    "left ventricle",
+)
 
 TASKS: dict[str, TaskSpec] = {
     "spleen": TaskSpec(
@@ -142,6 +174,59 @@ TASKS: dict[str, TaskSpec] = {
         crop_margin=(16, 16, 4),
         organ_names=("liver",),
     ),
+    "multi_organ": TaskSpec(
+        # One model for all organs: CT abdomen, MRI prostate and MRI heart. Each source maps its
+        # labels into MULTI_ORGAN_NAMES. A case has only the organs of its source.
+        sources=(
+            DataSource(
+                "Task09_Spleen",
+                "spleen_*.nii.gz",
+                splits=("Tr", "Ts"),
+                label_map=((1, 1),),
+                modality="ct",
+            ),
+            DataSource(
+                "Task07_Pancreas",
+                "pancreas_*.nii.gz",
+                splits=("Tr", "Ts"),
+                label_map=((1, 3), (2, 3)),  # tumor merged into the pancreas
+                excluded_cases=PANCREAS_CASES_IN_FLARE22,
+                modality="ct",
+            ),
+            DataSource(
+                "AMOS22_CT",
+                "amos_*.nii.gz",
+                splits=("Tr", "Ts"),
+                label_map=((1, 1), (6, 2), (10, 3)),  # spleen, liver, pancreas
+                modality="ct",
+            ),
+            DataSource(
+                "Task05_Prostate",
+                "prostate_*.nii.gz",
+                label_map=((1, 4), (2, 5)),
+                modality="mri",
+                image_channel=0,  # T2
+            ),
+            DataSource(
+                "ProstateX_PICAI",
+                "prostatex_*.nii.gz",
+                label_map=((1, 4), (2, 5)),
+                modality="mri",
+            ),
+            DataSource(
+                "ACDC",
+                "patient*_frame[0-9][0-9].nii.gz",
+                label_suffix="_gt",
+                label_map=((1, 6), (2, 7), (3, 8)),
+                modality="mri",
+            ),
+        ),
+        modality="ct",
+        num_classes=1 + len(MULTI_ORGAN_NAMES),
+        patch_size=(128, 128, 32),
+        crop_margin=(16, 16, 2),
+        organ_names=MULTI_ORGAN_NAMES,
+    ),
 }
 
 
@@ -152,13 +237,36 @@ TASKS: dict[str, TaskSpec] = {
 # flare: the 50 labeled CT cases of FLARE22 (1 = liver, 3 = spleen), converted by
 # scripts/v2/jz/prepare_flare22.py.
 TEST_SETS: dict[str, dict[str, DataSource]] = {
-    "picai": {"prostate": DataSource("PICAI_test", "picai_*.nii.gz")},
+    "picai": {
+        "prostate": DataSource("PICAI_test", "picai_*.nii.gz"),
+        "multi_organ": DataSource(
+            "PICAI_test", "picai_*.nii.gz", label_map=((1, 4), (2, 5)), modality="mri"
+        ),
+    },
     "flare": {
         "liver": DataSource("FLARE22", "flare22_*.nii.gz", label_map=((1, 1),)),
         "spleen_amos": DataSource("FLARE22", "flare22_*.nii.gz", label_map=((3, 1),)),
         "spleen": DataSource("FLARE22", "flare22_*.nii.gz", label_map=((3, 1),)),
+        "multi_organ": DataSource(
+            "FLARE22",
+            "flare22_*.nii.gz",
+            label_map=((3, 1), (1, 2), (4, 3)),  # spleen, liver, pancreas
+            modality="ct",
+        ),
     },
 }
+
+
+def organ_names_of_source(task_name: str, source: DataSource) -> tuple[str, ...]:
+    """The organs that the labels of one source can hold: the targets of its label map, or all the
+    organs of the task."""
+    task = TASKS[task_name]
+
+    if source.label_map is None:
+        return task.organ_names
+
+    task_values = sorted({task_value for _source_value, task_value in source.label_map})
+    return tuple(task.organ_names[task_value - 1] for task_value in task_values)
 
 
 # ---------------------------------------------------------------------------
@@ -258,8 +366,8 @@ def split_cases(
 class MapSourceLabels:
     """Give the labels of each source the values of the task (``DataSource.label_map``).
 
-    It reads and removes the ``source`` key of the case. The sources without a map keep their
-    labels.
+    It reads the ``source`` key of the case (the key stays: the organ-name experts use it). The
+    sources without a map keep their labels.
     """
 
     def __init__(self, sources: Sequence[DataSource]) -> None:
@@ -269,7 +377,7 @@ class MapSourceLabels:
 
     def __call__(self, data: dict) -> dict:
         data = dict(data)
-        source_folder = data.pop("source", None)
+        source_folder = data.get("source")
         label_map = self.label_map_of_source.get(source_folder)
 
         if label_map is None:
@@ -286,16 +394,42 @@ class MapSourceLabels:
         return data
 
 
-class SelectImageChannel:
-    """Keep one channel of a multi-channel image (for example T2 of MSD prostate)."""
+class PreprocessImageBySource:
+    """Select the image channel and scale the intensity to [0, 1], with the values of the source.
 
-    def __init__(self, channel: int) -> None:
-        self.channel = channel
+    MAISI preprocessing: CT from [-1000, 1000] HU, MRI from the percentiles 0 to 99.5.
+    """
+
+    def __init__(self, task: TaskSpec, sources: Sequence[DataSource]) -> None:
+        self.task = task
+        self.source_of_folder = {source.folder: source for source in sources}
+
+        self.scale_ct = ScaleIntensityRanged(
+            keys="image", a_min=-1000, a_max=1000, b_min=0.0, b_max=1.0, clip=True
+        )
+        self.scale_mri = ScaleIntensityRangePercentilesd(
+            keys="image", lower=0, upper=99.5, b_min=0.0, b_max=1.0, clip=True
+        )
 
     def __call__(self, data: dict) -> dict:
         data = dict(data)
-        data["image"] = data["image"][self.channel : self.channel + 1]
-        return data
+        source = self.source_of_folder.get(data.get("source"))
+
+        modality = self.task.modality
+        image_channel = self.task.image_channel
+
+        if source is not None:
+            modality = source.modality or modality
+            if source.image_channel is not None:
+                image_channel = source.image_channel
+
+        if image_channel is not None:
+            data["image"] = data["image"][image_channel : image_channel + 1]
+
+        if modality == "ct":
+            return self.scale_ct(data)
+
+        return self.scale_mri(data)
 
 
 def build_transforms(task_name: str, extra_sources: Sequence[DataSource] = ()) -> Compose:
@@ -306,30 +440,15 @@ def build_transforms(task_name: str, extra_sources: Sequence[DataSource] = ()) -
     """
     task = TASKS[task_name]
 
+    all_sources = [*task.sources, *extra_sources]
+
     transforms = [
         LoadImaged(keys=["image", "label"], image_only=True),
         EnsureChannelFirstd(keys=["image", "label"]),
-        MapSourceLabels([*task.sources, *extra_sources]),
+        MapSourceLabels(all_sources),
+        PreprocessImageBySource(task, all_sources),
+        Orientationd(keys=["image", "label"], axcodes="RAS"),
     ]
-
-    if task.image_channel is not None:
-        transforms.append(SelectImageChannel(task.image_channel))
-
-    transforms.append(Orientationd(keys=["image", "label"], axcodes="RAS"))
-
-    # MAISI preprocessing: CT from [-1000, 1000] HU, MRI from percentiles 0 to 99.5.
-    if task.modality == "ct":
-        transforms.append(
-            ScaleIntensityRanged(
-                keys="image", a_min=-1000, a_max=1000, b_min=0.0, b_max=1.0, clip=True
-            )
-        )
-    else:
-        transforms.append(
-            ScaleIntensityRangePercentilesd(
-                keys="image", lower=0, upper=99.5, b_min=0.0, b_max=1.0, clip=True
-            )
-        )
 
     transforms += [
         CropForegroundd(

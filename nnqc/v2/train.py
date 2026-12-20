@@ -43,6 +43,7 @@ import math
 import signal
 import sys
 import time
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
@@ -62,7 +63,13 @@ from tqdm import tqdm
 
 from nnqc.v2.autoencoder import MaskAutoencoder3D, labels_to_one_hot
 from nnqc.v2.corruptions import corrupt_batch, corrupt_labels
-from nnqc.v2.data import TASKS, build_datasets, build_loaders
+from nnqc.v2.data import (
+    TASKS,
+    DataSource,
+    build_datasets,
+    build_loaders,
+    organ_names_of_source,
+)
 from nnqc.v2.experts import (
     MaisiAnatomyExpert,
     TeamOfExperts,
@@ -607,27 +614,54 @@ def context_dim_of(config: TrainingConfig) -> int:
     return MaisiAnatomyExpert(pooled_grid_size=config.pooled_grid_size).token_dim
 
 
-def organ_embeddings_of(config: TrainingConfig) -> torch.Tensor | None:
-    """The Qwen3 embeddings [organs, 1024] of the task's organ names, if the context uses text."""
+def organ_embeddings_of(
+    config: TrainingConfig, extra_sources: Sequence[DataSource] = ()
+) -> dict[str, torch.Tensor] | None:
+    """The Qwen3 embeddings of the organs of each source, if the context uses text.
+
+    Return {source folder: [tokens, 1024]}. A source has the organs of its label map (for example
+    spleen, liver and pancreas for AMOS in multi_organ). All the sources get the same number of
+    tokens: the largest number of organs of a training source. A source with fewer organs repeats
+    its last organ name. ``extra_sources`` are test sets.
+    """
     if config.conditioning != "image+text":
         return None
 
-    return load_organ_embeddings(TASKS[config.task].organ_names, config.organ_embeddings_path)
+    task = TASKS[config.task]
+    organ_names_of_folder = {
+        source.folder: organ_names_of_source(config.task, source)
+        for source in [*task.sources, *extra_sources]
+    }
+    num_tokens = max(len(organ_names_of_source(config.task, source)) for source in task.sources)
+
+    embeddings_of_folder = {}
+
+    for folder, organ_names in organ_names_of_folder.items():
+        if len(organ_names) > num_tokens:
+            raise ValueError(f"{folder} has {len(organ_names)} organs, the model {num_tokens}.")
+
+        padding = [organ_names[-1]] * (num_tokens - len(organ_names))
+        embeddings_of_folder[folder] = load_organ_embeddings(
+            [*organ_names, *padding], config.organ_embeddings_path
+        )
+
+    return embeddings_of_folder
 
 
 def expert_inputs(
     scan_latents: dict[str, torch.Tensor],
-    case_names,
-    organ_embeddings: torch.Tensor | None,
+    batch: dict,
+    organ_embeddings: dict[str, torch.Tensor] | None,
     device: torch.device,
 ) -> dict[str, torch.Tensor]:
-    """The inputs of the experts for one batch."""
-    scan_latent = batch_scan_latents(scan_latents, case_names, device)
+    """The inputs of the experts for one batch: the scan latents, and the organ-name embeddings
+    of the source of each case."""
+    scan_latent = batch_scan_latents(scan_latents, batch["name"], device)
     inputs = {"scan_latent": scan_latent}
 
     if organ_embeddings is not None:
-        batch_size = scan_latent.shape[0]
-        inputs["organ_embedding"] = organ_embeddings.to(device).expand(batch_size, -1, -1)
+        case_embeddings = [organ_embeddings[folder] for folder in batch["source"]]
+        inputs["organ_embedding"] = torch.stack(case_embeddings).to(device)
 
     return inputs
 
@@ -764,7 +798,7 @@ def validate_diffusion(
     sampling_scheduler: DDIMScheduler,
     scale_factor: float,
     scan_latents: dict[str, torch.Tensor],
-    organ_embeddings: torch.Tensor | None,
+    organ_embeddings: dict[str, torch.Tensor] | None,
     validation_loader,
     config: TrainingConfig,
     writer: SummaryWriter,
@@ -799,7 +833,7 @@ def validate_diffusion(
 
         candidate_one_hot = labels_to_one_hot(candidate_labels, task.num_classes)
 
-        context_tokens = team(expert_inputs(scan_latents, batch["name"], organ_embeddings, device))
+        context_tokens = team(expert_inputs(scan_latents, batch, organ_embeddings, device))
 
         latent_size = tuple(size // autoencoder.downsample_factor for size in labels.shape[2:])
         noise_generator = torch.Generator(device=device).manual_seed(20_000 + case_index)
@@ -907,8 +941,8 @@ def bridge_loss(
     real_one_hot: torch.Tensor,
     candidate_one_hot: torch.Tensor,
     scan_latents: dict[str, torch.Tensor],
-    case_names,
-    organ_embeddings: torch.Tensor | None,
+    batch: dict,
+    organ_embeddings: dict[str, torch.Tensor] | None,
     scale_factor: float,
     config: TrainingConfig,
     device: torch.device,
@@ -927,7 +961,7 @@ def bridge_loss(
     target_velocity = real_latent - candidate_latent
 
     with autocast_context(device):
-        context_tokens = team(expert_inputs(scan_latents, case_names, organ_embeddings, device))
+        context_tokens = team(expert_inputs(scan_latents, batch, organ_embeddings, device))
         predicted_velocity = ldm(
             bridge_latent, bridge_timesteps(bridge_time, config), candidate_one_hot, context_tokens
         )
@@ -1114,7 +1148,7 @@ def train_diffusion(
                     real_one_hot,
                     candidate_one_hot,
                     scan_latents,
-                    batch["name"],
+                    batch,
                     organ_embeddings,
                     scale_factor,
                     config,
@@ -1130,7 +1164,7 @@ def train_diffusion(
 
                 with autocast_context(device):
                     context_tokens = team(
-                        expert_inputs(scan_latents, batch["name"], organ_embeddings, device)
+                        expert_inputs(scan_latents, batch, organ_embeddings, device)
                     )
                     predicted_noise = training_inferer(
                         inputs=real_one_hot,

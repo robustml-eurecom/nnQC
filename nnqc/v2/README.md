@@ -144,6 +144,16 @@ imports and research workflows were not checked.
 
 ## Change log
 
+- Task `multi_organ`: one model for 8 organs in a shared label space (spleen,
+  liver, pancreas, prostate PZ and TZ, RV, myocardium, LV), patch
+  128x128x32. Sources: MSD spleen, MSD pancreas (without the 52 cases that are
+  FLARE22 scans), AMOS CT (spleen, liver, pancreas), MSD prostate, ProstateX,
+  ACDC. Test sets: `flare` (spleen, liver, pancreas) and `picai`.
+  `DataSource.modality` and `DataSource.image_channel` set the preprocessing
+  of each source (CT and MRI in one task). The organ-name tokens are now the
+  organs of the source of each case (padded by repetition), not all the
+  organs of the task. `scripts/v2/jz/submit_multi_organ.sh` trains one shared
+  autoencoder, then DDIM and bridge, each with image and image+text context.
 - Branch `nnqc-v2-bridge`: `--process bridge`, a deterministic variant with no
   Gaussian noise. The candidate latent is the start point. The LDM learns the
   velocity `z_real - z_candidate` on the path

@@ -332,7 +332,11 @@ def main() -> None:
         config, arguments.test_set, arguments.num_workers, arguments.max_cases
     )
     scan_latents = cache_scan_latents(config, [evaluation_loader], device)
-    organ_embeddings = organ_embeddings_of(config)
+    test_sources = []
+    if arguments.test_set != "validation":
+        test_sources = [TEST_SETS[arguments.test_set][config.task]]
+
+    organ_embeddings = organ_embeddings_of(config, test_sources)
     _training_scheduler, sampling_scheduler = build_noise_schedulers(config)
 
     bin_edges = np.linspace(arguments.lowest_dice, arguments.highest_dice, arguments.num_bins + 1)
@@ -345,7 +349,7 @@ def main() -> None:
         case_name = batch["name"][0]
         labels = batch["label"].as_tensor().to(device)
 
-        context_tokens = team(expert_inputs(scan_latents, batch["name"], organ_embeddings, device))
+        context_tokens = team(expert_inputs(scan_latents, batch, organ_embeddings, device))
         latent_size = tuple(size // autoencoder.downsample_factor for size in labels.shape[2:])
 
         # Candidates in each Dice bin

@@ -9,6 +9,9 @@
 #
 # Each job starts after the previous one ends (afterany), and continues from the
 # last checkpoint. When the training is finished, the remaining jobs stop at once.
+#
+# NNQC_AFTER_OK_JOB=<job id> makes the first job wait until that job ends with
+# success (afterok), for example a shared autoencoder job.
 
 set -euo pipefail
 
@@ -31,6 +34,8 @@ for job_number in $(seq 1 "${NUMBER_OF_JOBS}"); do
     dependency_option=()
     if [[ -n "${previous_job_id}" ]]; then
         dependency_option=(--dependency="afterany:${previous_job_id}")
+    elif [[ -n "${NNQC_AFTER_OK_JOB:-}" ]]; then
+        dependency_option=(--dependency="afterok:${NNQC_AFTER_OK_JOB}")
     fi
 
     previous_job_id=$(sbatch --parsable \
