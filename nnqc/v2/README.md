@@ -144,6 +144,10 @@ imports and research workflows were not checked.
 
 ## Change log
 
+- The cases are preprocessed in the main thread by default (`--num-workers 0`).
+  On Jean Zay the thread pool of MONAI `CacheDataset` kept about one
+  full-size scan for each case in memory: the liver and multi_organ jobs ran
+  out of their 120 GB. In the main thread the memory stays flat.
 - Task `multi_organ`: one model for 8 organs in a shared label space (spleen,
   liver, pancreas, prostate PZ and TZ, RV, myocardium, LV), patch
   128x128x32. Sources: MSD spleen, MSD pancreas (without the 52 cases that are

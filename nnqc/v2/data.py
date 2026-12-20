@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import torch
-from monai.data import CacheDataset, DataLoader
+from monai.data import CacheDataset, DataLoader, Dataset
 from monai.transforms import (
     Compose,
     CropForegroundd,
@@ -27,6 +27,7 @@ from monai.transforms import (
     ScaleIntensityRanged,
     ScaleIntensityRangePercentilesd,
 )
+from tqdm import tqdm
 
 DEFAULT_DATA_ROOT = "/lustre/fswork/projects/rech/rpv/uxl51vf/PanQC/datasets"
 
@@ -471,12 +472,30 @@ def build_transforms(task_name: str, extra_sources: Sequence[DataSource] = ()) -
 # ---------------------------------------------------------------------------
 
 
+def cache_cases(cases: Sequence[dict], transforms: Compose, num_workers: int = 0) -> Dataset:
+    """Preprocess each case once and keep the result in memory.
+
+    With ``num_workers`` 0 or 1, the cases are preprocessed one after the other in the main
+    thread. On Jean Zay, the thread pool of MONAI ``CacheDataset`` kept about one full-size scan
+    for each case in memory, and the jobs with large CT scans (MSD liver, AMOS) ran out of memory.
+    In the main thread the memory stays flat.
+    """
+    if num_workers > 1:
+        return CacheDataset(cases, transform=transforms, cache_rate=1.0, num_workers=num_workers)
+
+    preprocessed_cases = [
+        transforms(case) for case in tqdm(cases, desc="Preprocessing", unit="case", mininterval=30)
+    ]
+
+    return Dataset(preprocessed_cases)
+
+
 def build_datasets(
     task_name: str,
     data_root: str | Path | None = None,
-    num_workers: int = 8,
+    num_workers: int = 0,
     max_cases: int | None = None,
-) -> tuple[CacheDataset, CacheDataset, list[dict[str, str]], list[dict[str, str]]]:
+) -> tuple[Dataset, Dataset, list[dict[str, str]], list[dict[str, str]]]:
     """Preprocess and cache all the volumes once. Return the two datasets and the two case lists."""
     cases = find_cases(task_name, data_root)
 
@@ -486,18 +505,14 @@ def build_datasets(
     training_cases, validation_cases = split_cases(cases)
     transforms = build_transforms(task_name)
 
-    training_dataset = CacheDataset(
-        training_cases, transform=transforms, cache_rate=1.0, num_workers=num_workers
-    )
-    validation_dataset = CacheDataset(
-        validation_cases, transform=transforms, cache_rate=1.0, num_workers=num_workers
-    )
+    training_dataset = cache_cases(training_cases, transforms, num_workers)
+    validation_dataset = cache_cases(validation_cases, transforms, num_workers)
 
     return training_dataset, validation_dataset, training_cases, validation_cases
 
 
 def build_loaders(
-    training_dataset: CacheDataset, validation_dataset: CacheDataset, batch_size: int
+    training_dataset: Dataset, validation_dataset: Dataset, batch_size: int
 ) -> tuple[DataLoader, DataLoader]:
     """Shuffled training batches, and validation one case at a time.
 

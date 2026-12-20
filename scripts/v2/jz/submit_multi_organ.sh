@@ -20,7 +20,7 @@ set -euo pipefail
 
 DDIM_JOBS="${1:-8}"
 BRIDGE_JOBS="${2:-7}"
-NUM_WORKERS="${NNQC_NUM_WORKERS:-4}"
+NUM_WORKERS="${NNQC_NUM_WORKERS:-0}"
 MULTI_RUNS_DIR="${NNQC_MULTI_RUNS_DIR:-${SCRATCH}/nnqc/runs_v2_multi}"
 
 SHARED_AUTOENCODER="${MULTI_RUNS_DIR}/ddim_image/multi_organ/autoencoder"

@@ -133,7 +133,7 @@ class TrainingConfig:
     # Debugging
     patch_size: tuple[int, int, int] | None = None
     max_cases: int | None = None
-    num_workers: int = 8
+    num_workers: int = 0
     stages: list[str] = field(
         default_factory=lambda: ["autoencoder", "reconstruction", "diffusion"]
     )
@@ -1319,7 +1319,12 @@ def parse_arguments() -> TrainingConfig:
     parser.add_argument(
         "--max-cases", type=int, default=None, help="Use only the first N cases (tests)."
     )
-    parser.add_argument("--num-workers", type=int, default=8)
+    parser.add_argument(
+        "--num-workers",
+        type=int,
+        default=0,
+        help="Threads that preprocess the cases. 0 or 1: the main thread (no memory growth).",
+    )
     parser.add_argument("--seed", type=int, default=0)
     arguments = parser.parse_args()
 

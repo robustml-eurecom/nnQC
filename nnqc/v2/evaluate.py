@@ -28,7 +28,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import seaborn as sns  # noqa: E402
 import torch  # noqa: E402
-from monai.data import CacheDataset, DataLoader  # noqa: E402
+from monai.data import DataLoader  # noqa: E402
 from monai.metrics import compute_dice  # noqa: E402
 from scipy.stats import spearmanr  # noqa: E402
 
@@ -38,6 +38,7 @@ from nnqc.v2.data import (  # noqa: E402
     TASKS,
     TEST_SETS,
     build_transforms,
+    cache_cases,
     find_cases,
     find_source_cases,
     split_cases,
@@ -159,7 +160,7 @@ def build_evaluation_loader(
         cases = cases[:max_cases]
 
     transforms = build_transforms(config.task, extra_sources=test_sources)
-    dataset = CacheDataset(cases, transform=transforms, cache_rate=1.0, num_workers=num_workers)
+    dataset = cache_cases(cases, transforms, num_workers)
 
     return DataLoader(dataset, batch_size=1, shuffle=False, num_workers=0)
 
@@ -299,7 +300,12 @@ def main() -> None:
     parser.add_argument("--lowest-dice", type=float, default=0.2)
     parser.add_argument("--highest-dice", type=float, default=0.9)
     parser.add_argument("--max-attempts", type=int, default=400)
-    parser.add_argument("--num-workers", type=int, default=8)
+    parser.add_argument(
+        "--num-workers",
+        type=int,
+        default=0,
+        help="Threads that preprocess the cases. 0 or 1: the main thread (no memory growth).",
+    )
     arguments = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
